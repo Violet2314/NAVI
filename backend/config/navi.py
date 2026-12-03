@@ -15,6 +15,29 @@ DEFAULT_CONFIG = {
     "screenshot_dir": str(NAVI_HOME / "data" / "screenshots"),
     "memory_dir": str(NAVI_HOME / "memory"),
 
+    "layered_memory": {
+        "enabled": True,
+        "provider": "local",  # local | tencent (MemoryCore v3)
+        "semantic": True,
+        "context_chars": 6000,
+        "tencent": {
+            "endpoint": "http://127.0.0.1:8001",
+            "api_key_env": "TENCENT_MEMORY_API_KEY",
+            "service_id": "", "team_id": "", "agent_id": "", "user_id": "",
+            "timeout_sec": 10,
+        },
+    },
+    "tracing": {"enabled": True},
+    "voice": {
+        "enabled": False,
+        "model": "gpt-realtime",
+        "api_key_env": "OPENAI_REALTIME_API_KEY",
+        "base_url": "https://api.openai.com/v1",
+        "voice": "marin",
+        "slow_model": "",  # Empty inherits the configured text model.
+        "slow_timeout_sec": 90,
+    },
+
     "llm": {
         "vision_provider": "doubao",
         "vision_model": "doubao-vision-pro",
@@ -97,6 +120,9 @@ class NaviConfig:
     data_dir: str = str(NAVI_HOME / "data")
     screenshot_dir: str = str(NAVI_HOME / "data" / "screenshots")
     memory_dir: str = str(NAVI_HOME / "memory")
+    layered_memory: dict = field(default_factory=dict)
+    tracing: dict = field(default_factory=dict)
+    voice: dict = field(default_factory=dict)
     llm: dict = field(default_factory=dict)
     reports: dict = field(default_factory=dict)
     collector: dict = field(default_factory=dict)

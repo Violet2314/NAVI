@@ -40,6 +40,7 @@ from bus.events import InboundMessage, OutboundMessage
 from bus.queue import MessageBus
 from providers.base import LLMProvider
 from session.manager import Session, SessionManager
+from observability.trace import TraceStore, record, traced
 
 if TYPE_CHECKING:
     from config.schema import ChannelsConfig, ExecToolConfig, WebSearchConfig
@@ -102,6 +103,7 @@ class AgentLoop:
         session_manager: SessionManager | None = None,
         mcp_servers: dict | None = None,
         channels_config: ChannelsConfig | None = None,
+        runtime_config=None,
     ):
         from config.schema import ExecToolConfig, WebSearchConfig
 
@@ -118,8 +120,19 @@ class AgentLoop:
         self.cron_service = cron_service
         self.restrict_to_workspace = restrict_to_workspace
 
-        self.context = ContextBuilder(workspace)
-        self.sessions = session_manager or SessionManager(workspace)
+        from config import get_config
+        self.runtime_config = runtime_config or get_config()
+        self.trace_store = TraceStore(Path(self.runtime_config.data_dir) / "traces",
+                                      enabled=self.runtime_config.tracing.get("enabled", True))
+        self.layered_memory = None
+        if self.runtime_config.layered_memory.get("enabled", True):
+            from memory.layers import LayeredMemory
+            self.layered_memory = LayeredMemory(
+                workspace, Path(self.runtime_config.memory_dir) / "layers",
+                self.runtime_config.layered_memory,
+            )
+        self.context = ContextBuilder(workspace, layered_memory=self.layered_memory)
+        self.sessions = session_manager or SessionManager(workspace, persistent=self.layered_memory is None)
 
         # ── 初始化 SubdirectoryHints 和 SkillDeduplicator 单例 ──────────────
         get_hint_tracker(workspace)
@@ -138,6 +151,7 @@ class AgentLoop:
             web_proxy=web_proxy,
             exec_config=self.exec_config,
             restrict_to_workspace=restrict_to_workspace,
+            trace_store=self.trace_store,
         )
 
         self._running = False
@@ -162,7 +176,7 @@ class AgentLoop:
         # ── Phase 2: InsightsEngine 初始化 ────────────────────────────────
         try:
             from config import get_config
-            _db_path = str(Path(get_config().data_dir) / "app.db")
+            _db_path = str(Path(self.runtime_config.data_dir) / "app.db")
             self._db_path = _db_path
             get_insights_engine(_db_path)  # 初始化单例
         except Exception:
@@ -187,6 +201,9 @@ class AgentLoop:
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SpawnTool(manager=self.subagents))
         self.tools.register(SkillManageTool(workspace=self.workspace))
+        if self.layered_memory:
+            from agent.tools.memory import MemoryTool
+            self.tools.register(MemoryTool(self.layered_memory))
         if self.cron_service:
             self.tools.register(CronTool(self.cron_service))
 
@@ -242,6 +259,7 @@ class AgentLoop:
         initial_messages: list[dict],
         on_progress: Callable[..., Awaitable[None]] | None = None,
         session_type: str = "chat",
+        model: str | None = None,
     ) -> tuple[str | None, list[str], list[dict]]:
         """Run the agent iteration loop.
 
@@ -252,6 +270,7 @@ class AgentLoop:
         from agent.scratchpad import Scratchpad, ScratchEntry, summarize_args, make_call_sig
 
         messages = initial_messages
+        active_model = model or self.model
         iteration = 0
         final_content = None
         tools_used: list[str] = []
@@ -294,10 +313,10 @@ class AgentLoop:
                     ),
                 }
                 try:
-                    _reflect_resp = await self.provider.chat_with_retry(
+                    _reflect_resp = await self._chat_traced(
                         messages=messages + [_reflect_msg],
                         tools=None,  # 反思阶段不带工具，强制文字输出
-                        model=self.model,
+                        model=active_model,
                     )
                     _reflect_text = self._strip_think(_reflect_resp.content) or ""
                     if _reflect_text:
@@ -332,10 +351,10 @@ class AgentLoop:
                 if scratch_text else messages
             )
 
-            response = await self.provider.chat_with_retry(
+            response = await self._chat_traced(
                 messages=augmented_messages,
                 tools=tool_defs,
-                model=self.model,
+                model=active_model,
             )
 
             if response.has_tool_calls:
@@ -362,14 +381,21 @@ class AgentLoop:
                     args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                     logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
                     _t_start = time.monotonic()
-                    _tool_ok = True
+                    _tool_ok = False
+                    result = "Cancelled before tool returned"
+                    record("tool_call", iteration=iteration, call_id=tool_call.id,
+                           name=tool_call.name, arguments=tool_call.arguments)
                     try:
                         result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                        _tool_ok = not (isinstance(result, str) and result.startswith("Error"))
                     except Exception as _exc:
                         _tool_ok = False
                         result = f"Error: {_exc}"
                         raise _exc
                     finally:
+                        record("tool_result", iteration=iteration, call_id=tool_call.id,
+                               name=tool_call.name, output=result, success=_tool_ok,
+                               duration_ms=int((time.monotonic() - _t_start) * 1000))
                         # ── Phase 2: 记录工具调用日志 ────────────────────
                         if getattr(self, "_db_path", None) and getattr(self, "_current_session_key", None):
                             _dur = int((time.monotonic() - _t_start) * 1000)
@@ -480,10 +506,10 @@ class AgentLoop:
                 ),
             }]
             try:
-                fallback = await self.provider.chat_with_retry(
+                fallback = await self._chat_traced(
                     messages=fallback_messages,
                     tools=None,                       # 关键：关掉工具
-                    model=self.model,
+                    model=active_model,
                 )
                 final_content = self._strip_think(fallback.content) or (
                     "（多次尝试后没能完成这个任务，能不能再说一遍需求？）"
@@ -692,6 +718,29 @@ class AgentLoop:
         self._running = False
         logger.info("Agent loop stopping")
 
+    async def _chat_traced(self, **request):
+        record("model_request", **request)
+        response = await self.provider.chat_with_retry(**request)
+        record("model_response", model=request.get("model"), content=response.content,
+               tool_calls=[tc.to_openai_tool_call() for tc in response.tool_calls],
+               finish_reason=response.finish_reason, usage=response.usage)
+        return response
+
+    @traced("memory_finalize")
+    async def end_session(self, session_key: str) -> dict:
+        if self.layered_memory:
+            snapshot = self.sessions.end(session_key)
+            record("l0_cleared", session_key=session_key, message_count=len(snapshot))
+            try:
+                await self.layered_memory.finalize(session_key, snapshot, self.provider)
+                return {"cleared": True, "memory_saved": True}
+            except Exception as exc:
+                record("memory_finalize_failed", session_key=session_key, error=str(exc))
+                logger.warning("L0 cleared; memory extraction failed for {}: {}", session_key, exc)
+                return {"cleared": True, "memory_saved": False, "error": str(exc)}
+        return {"cleared": False, "reason": "layered_memory_disabled"}
+
+    @traced("agent")
     async def _process_message(
         self,
         msg: InboundMessage,
@@ -706,7 +755,8 @@ class AgentLoop:
             logger.info("Processing system message from {}", msg.sender_id)
             key = f"{channel}:{chat_id}"
             session = self.sessions.get_or_create(key)
-            await self.memory_consolidator.maybe_consolidate_by_tokens(session)
+            if not self.layered_memory:
+                await self.memory_consolidator.maybe_consolidate_by_tokens(session)
             self._set_tool_context(channel, chat_id, msg.metadata.get("message_id"))
             history = session.get_history(max_messages=0)
             # Subagent results should be assistant role, other system messages use user role
@@ -719,7 +769,8 @@ class AgentLoop:
             final_content, _, all_msgs = await self._run_agent_loop(messages, session_type="system")
             self._save_turn(session, all_msgs, 1 + len(history))
             self.sessions.save(session)
-            self._schedule_background(self.memory_consolidator.maybe_consolidate_by_tokens(session))
+            if not self.layered_memory:
+                self._schedule_background(self.memory_consolidator.maybe_consolidate_by_tokens(session))
             return OutboundMessage(channel=channel, chat_id=chat_id,
                                   content=final_content or "Background task completed.")
 
@@ -742,6 +793,10 @@ class AgentLoop:
         # Slash commands
         cmd = msg.content.strip().lower()
         if cmd == "/new":
+            if self.layered_memory:
+                await self.end_session(key)
+                return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id,
+                                       content="New session started.")
             snapshot = session.messages[session.last_consolidated:]
             session.clear()
             self.sessions.save(session)
@@ -763,7 +818,8 @@ class AgentLoop:
             return OutboundMessage(
                 channel=msg.channel, chat_id=msg.chat_id, content="\n".join(lines),
             )
-        await self.memory_consolidator.maybe_consolidate_by_tokens(session)
+        if not self.layered_memory:
+            await self.memory_consolidator.maybe_consolidate_by_tokens(session)
 
         # ── Phase 2: 设置当前 session key（供工具调用日志使用）──────────────
         self._current_session_key = key
@@ -779,9 +835,9 @@ class AgentLoop:
         prefetch_context = ""
         try:
             from memory.fact_memory import get_fact_memory
-            fm = get_fact_memory()
+            fm = None if self.layered_memory else get_fact_memory()
             # 用用户消息作为查询键，检索最相关的事实
-            relevant_facts = fm.search_facts(msg.content, limit=5)
+            relevant_facts = fm.search_facts(msg.content, limit=5) if fm else []
             if relevant_facts:
                 lines = [f"  - {f['content']}" for f in relevant_facts]
                 prefetch_context = (
@@ -817,6 +873,7 @@ class AgentLoop:
 
         final_content, _, all_msgs = await self._run_agent_loop(
             initial_messages, on_progress=on_progress or _bus_progress,
+            model=msg.metadata.get("model_override"),
         )
 
         if final_content is None:
@@ -831,11 +888,12 @@ class AgentLoop:
 
         # ── 所有持久化/后台工作放到 background，不阻塞 return ──────────
         async def _post_process():
-            self._save_turn(session, all_msgs, 1 + len(history))
-            self.sessions.save(session)
-            self._schedule_background(self.memory_consolidator.maybe_consolidate_by_tokens(session))
-            # ── 生命周期钩子：会话结束后更新用户画像 + 触发 fact 入队 ──
-            self._schedule_background(self.memory_consolidator.on_session_end(session, self.workspace))
+            if not self.layered_memory:
+                self._save_turn(session, all_msgs, 1 + len(history))
+                self.sessions.save(session)
+                self._schedule_background(self.memory_consolidator.maybe_consolidate_by_tokens(session))
+                # Legacy memory lifecycle; layered L0 ends explicitly instead.
+                self._schedule_background(self.memory_consolidator.on_session_end(session, self.workspace))
             # ── Phase 2: 写入 agent_sessions 统计（upsert，幂等）──────
             if self._db_path:
                 tool_count = sum(
@@ -851,6 +909,9 @@ class AgentLoop:
                     ended=True,
                 )
 
+        if self.layered_memory:
+            self._save_turn(session, all_msgs, 1 + len(history))
+            self.sessions.save(session)
         self._schedule_background(_post_process())
 
         if is_message_tool_sent:
@@ -907,9 +968,12 @@ class AgentLoop:
         channel: str = "cli",
         chat_id: str = "direct",
         on_progress: Callable[[str], Awaitable[None]] | None = None,
+        model_override: str | None = None,
     ) -> str:
         """Process a message directly (for CLI or cron usage)."""
         await self._connect_mcp()
-        msg = InboundMessage(channel=channel, sender_id="user", chat_id=chat_id, content=content)
-        response = await self._process_message(msg, session_key=session_key, on_progress=on_progress)
+        msg = InboundMessage(channel=channel, sender_id="user", chat_id=chat_id, content=content,
+                             metadata={"model_override": model_override} if model_override else {})
+        async with self._get_session_lock(session_key):
+            response = await self._process_message(msg, session_key=session_key, on_progress=on_progress)
         return response.content if response else ""

@@ -18,6 +18,7 @@ from bus.queue import MessageBus
 from config.schema import ExecToolConfig, WebSearchConfig
 from providers.base import LLMProvider
 from utils.helpers import build_assistant_message
+from observability.trace import TraceStore, record, traced
 
 
 class SubagentManager:
@@ -33,10 +34,12 @@ class SubagentManager:
         web_proxy: str | None = None,
         exec_config: "ExecToolConfig | None" = None,
         restrict_to_workspace: bool = False,
+        trace_store: TraceStore | None = None,
     ):
         from config.schema import ExecToolConfig, WebSearchConfig
 
         self.provider = provider
+        self.trace_store = trace_store or TraceStore(workspace / "traces")
         self.workspace = workspace
         self.bus = bus
         self.model = model or provider.get_default_model()
@@ -79,6 +82,7 @@ class SubagentManager:
         logger.info("Spawned subagent [{}]: {}", task_id, display_label)
         return f"Subagent [{display_label}] started (id: {task_id}). I'll notify you when it completes."
 
+    @traced("subagent")
     async def _run_subagent(
         self,
         task_id: str,
@@ -120,11 +124,15 @@ class SubagentManager:
             while True:
                 iteration += 1
 
+                record("model_request", model=self.model, messages=messages, tools=tools.get_definitions())
                 response = await self.provider.chat_with_retry(
                     messages=messages,
                     tools=tools.get_definitions(),
                     model=self.model,
                 )
+                record("model_response", model=self.model, content=response.content,
+                       tool_calls=[tc.to_openai_tool_call() for tc in response.tool_calls],
+                       finish_reason=response.finish_reason, usage=response.usage)
 
                 if response.has_tool_calls:
                     tool_call_dicts = [
@@ -142,7 +150,10 @@ class SubagentManager:
                     for tool_call in response.tool_calls:
                         args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                         logger.debug("Subagent [{}] executing: {} with arguments: {}", task_id, tool_call.name, args_str)
+                        record("tool_call", call_id=tool_call.id, name=tool_call.name, arguments=tool_call.arguments)
                         result = await tools.execute(tool_call.name, tool_call.arguments)
+                        record("tool_result", call_id=tool_call.id, name=tool_call.name, output=result,
+                               success=not (isinstance(result, str) and result.startswith("Error")))
                         messages.append({
                             "role": "tool",
                             "tool_call_id": tool_call.id,
@@ -157,10 +168,12 @@ class SubagentManager:
                 final_result = "Task completed but no final response was generated."
 
             logger.info("Subagent [{}] completed successfully", task_id)
+            record("run_result", status="ok", output=final_result)
             await self._announce_result(task_id, label, task, final_result, origin, "ok")
 
         except Exception as e:
             error_msg = f"Error: {str(e)}"
+            record("run_result", status="error", output=error_msg)
             logger.error("Subagent [{}] failed: {}", task_id, e)
             await self._announce_result(task_id, label, task, error_msg, origin, "error")
 

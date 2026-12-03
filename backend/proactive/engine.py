@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from session.manager import SessionManager
 
 logger = logging.getLogger("navi.proactive.engine")
+from observability.trace import traced
 
 
 class ProactiveEngine:
@@ -70,6 +71,11 @@ class ProactiveEngine:
         buffer_merge_window: int = BUFFER_MERGE_WINDOW_SEC,
     ):
         self.db_path = db_path
+        from pathlib import Path
+        from config import get_config
+        from observability.trace import TraceStore
+        self.trace_store = TraceStore(Path(db_path).parent / "traces",
+                                      enabled=get_config().tracing.get("enabled", True))
         self.soul_content = soul_content
         self.patrol_interval = patrol_interval
 
@@ -262,12 +268,15 @@ class ProactiveEngine:
     #  统一处理流程
     # ═══════════════════════════════════════════════════════════════════
 
+    @traced("proactive")
     async def _process_trigger(self, trigger: Trigger) -> None:
         """门控 → 抑制检查 → 策略选择 → LLM 生成 → 分发 → 记录"""
         logger.info(f"🔄 _process_trigger: type={trigger.type}, urgency={trigger.urgency:.2f}, context={trigger.context}")
 
         # 1. 门控：该不该说？（纯规则，零 token）
         passed, reason = self.gate.should_speak(trigger)
+        from observability.trace import record
+        record("gate_decision", stage="rules", passed=passed, reason=reason)
         if not passed:
             logger.info(f"🚫 Gate blocked: {trigger.type} ({reason})")
             return
@@ -281,6 +290,10 @@ class ProactiveEngine:
 
         # 3. 策略选择：说什么类型的话？
         context = self._gather_context_from_db()
+        should_speak, decision_reason = await self.generator.should_initiate(trigger, context)
+        record("gate_decision", stage="model", passed=should_speak, reason=decision_reason)
+        if not should_speak:
+            return
         strategy = self.strategies.select(trigger, context)
 
         # 4. LLM 生成：具体说什么？（仅此步消耗 token）
@@ -304,6 +317,7 @@ class ProactiveEngine:
 
         # 7. 注册到经验系统（等待反馈）
         self.experience.register_proactive_event(event_id, trigger.type, strategy)
+        record("proactive_sent", event_id=event_id, trigger=trigger.type, strategy=strategy, output=message)
 
         logger.info(
             f"✅ Proactive message sent: "

@@ -166,13 +166,14 @@ Navi 在这之上加的定制（只列 nanobot 层面的；生命周期相关的
 
 | 层 | 解决什么问题 | 怎么解决 |
 |---|---|---|
-| **Working Memory** | "她知道我刚才在说什么吗？" | 内存环形缓冲区，保留最近 N 轮完整对话 |
-| **Episodic Memory** | "我上个月在学什么来着？" | SQLite + ChromaDB + BM25 三路融合检索（语义相似 + 关键词 + 时间衰减加权）|
-| **Fact Memory** | "她还记得我是左撇子 / 喜欢咖啡吗？" | 从对话里异步抽取原子事实，Additive-Only 存储，`superseded_by` 链做版本演进 |
-| **User Profile** | "她怎么向 LLM 描述我是谁？" | 从 Fact Memory 自动投影成只读 `USER.md`，零 LLM 成本、零幻觉 |
-| **InsightsEngine** | "她怎么从行为里学到模式？" | 对工具使用、活动分布做统计，反哺 skill 排序与主动对话触发 |
+| **L0 Conversation** | "她知道我刚才在说什么吗？" | 当前会话原文，结束后清空运行时缓存 |
+| **L1 Atom** | "她记住的事实还是最新的吗？" | ChromaDB 语义 + SQLite FTS5 BM25 混合检索，同槽新事实替换旧值 |
+| **L2 Scenario** | "具体项目和场景放在哪里？" | 场景 Markdown，常驻目录，正文通过 memory 工具按需读 |
+| **L3 Persona** | "她是谁、用户是谁、有哪些工具？" | SOUL / USER / TOOLS 文件目录，正文按需读 |
 
-工程细节：**SSOT 单一事实来源**（FactMemory 一家说了算，USER.md 只读投影）· **记忆注入防护**（`<memory-context>` 包裹 + 前缀警告防提示词注入）· **异步抽取管线**（worker 不阻塞主循环）· **准入控制**（短对话 / 纯工具调用直接跳过，省 token）。
+四层边界参考 **TencentDB Agent Memory**，提供本地实现与 MemoryCore v3 HTTP 适配器；目录常驻、正文按需加载，控制上下文注入成本。原 FactMemory / EpisodicMemory 保留用于旧数据和采集链路。
+
+新增 **gpt-realtime 快端语音 → think_deeply 慢端 Agent** 的独立语音入口、完整 JSONL 执行轨迹、冻结环境快照的评测运行器，以及主动对话的规则 → 模型两阶段门控。实时语音和 Tencent 服务尚需配置与联调；前端提供语音客户端模块，尚未连接麦克风界面。实现入口、配置及验证范围见 [backend/ARCHITECTURE.md](backend/ARCHITECTURE.md)，评测用法见 [backend/evaluation/README.md](backend/evaluation/README.md)。
 
 #### Hermes-Agent — 生命周期 + 内部经济学
 

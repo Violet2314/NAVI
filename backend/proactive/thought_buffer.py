@@ -14,6 +14,7 @@ thought_buffer.py — 想法缓冲区：合并窗口，防连续轰炸
 4. 只输出一个最终的 merged trigger 送到后续流程
 """
 import logging
+import json
 from datetime import datetime
 from typing import Optional
 
@@ -42,10 +43,17 @@ class ThoughtBuffer:
     def is_empty(self) -> bool:
         return len(self._pending) == 0
 
-    def add(self, trigger: Trigger) -> None:
+    def add(self, trigger: Trigger, now: Optional[datetime] = None) -> None:
         """将触发放入缓冲区，开始/延续合并窗口"""
         if not self._first_add_time:
-            self._first_add_time = datetime.now()
+            self._first_add_time = now or datetime.now()
+        fingerprint = (trigger.type, json.dumps(trigger.context, sort_keys=True, default=str))
+        for index, pending in enumerate(self._pending):
+            key = (pending.type, json.dumps(pending.context, sort_keys=True, default=str))
+            if key == fingerprint:
+                if trigger.urgency > pending.urgency:
+                    self._pending[index] = trigger
+                return
         self._pending.append(trigger)
         logger.info(
             f"📥 Buffer add: {trigger.type} (urgency={trigger.urgency:.2f}), "
@@ -53,11 +61,11 @@ class ThoughtBuffer:
             f"will_flush_in={self.merge_window}s"
         )
 
-    def is_ready(self) -> bool:
+    def is_ready(self, now: Optional[datetime] = None) -> bool:
         """合并窗口是否到期（到期了才允许 flush）"""
         if not self._first_add_time or not self._pending:
             return False
-        elapsed = (datetime.now() - self._first_add_time).total_seconds()
+        elapsed = ((now or datetime.now()) - self._first_add_time).total_seconds()
         return elapsed >= self.merge_window
 
     def flush(self) -> Optional[Trigger]:

@@ -105,6 +105,12 @@ class LocalWSChannel:
             while True:
                 raw = await websocket.receive_text()
                 data = json.loads(raw)
+                # Each text message can opt out of TTS independently.
+                speak_reply = data.get("tts", True) is True
+                if data.get("type") == "session.end":
+                    result = await self.agent_loop.end_session(f"local_ws:{chat_id}")
+                    await websocket.send_json({"type": "session.ended", "chat_id": chat_id, **result})
+                    continue
                 content = data.get("content", "").strip()
                 # 前端发来的图片列表（base64 data URL，如 "data:image/png;base64,..."）
                 frontend_images: list[str] = data.get("images") or []
@@ -136,7 +142,7 @@ class LocalWSChannel:
                 try:
                     # L2 + episodic: 混合检索（Phase 1+2，按相关性）
                     from memory.episodic_memory import get_episodic_memory, should_retrieve
-                    if should_retrieve(content):
+                    if not self.agent_loop.layered_memory and should_retrieve(content):
                         _em = get_episodic_memory()
                         _ctx = _em.to_context_text(content, n=3)
                         if _ctx:
@@ -251,12 +257,12 @@ class LocalWSChannel:
                         }, exclude=websocket)
                         # TTS
                         _tts_clean = _clean
-                        async def _do_tts_tool():
+                        async def _do_tts_tool(speak=speak_reply, text=_tts_clean):
                             try:
                                 from tts.manager import get_tts_manager
                                 tts_mgr = get_tts_manager()
-                                if tts_mgr.enabled and _tts_clean.strip():
-                                    tts_text = _strip_markdown(_tts_clean)
+                                if speak and tts_mgr.enabled and text.strip():
+                                    tts_text = _strip_markdown(text)
                                     tts_audio_b64 = await tts_mgr.synthesize_to_base64(tts_text)
                                     await websocket.send_text(json.dumps({
                                         "type": "tts_audio", "audio": tts_audio_b64,
@@ -325,12 +331,12 @@ class LocalWSChannel:
                 logger.info(f"Response to {chat_id}: {clean_content[:60]}…")
 
                 # ── TTS 语音合成（后台并行，不阻塞）──────────────
-                async def _do_tts():
+                async def _do_tts(speak=speak_reply, text=clean_content):
                     try:
                         from tts.manager import get_tts_manager
                         tts_mgr = get_tts_manager()
-                        if tts_mgr.enabled and clean_content.strip():
-                            tts_text = _strip_markdown(clean_content)
+                        if speak and tts_mgr.enabled and text.strip():
+                            tts_text = _strip_markdown(text)
                             tts_audio_b64 = await tts_mgr.synthesize_to_base64(tts_text)
                             await websocket.send_text(json.dumps({
                                 "type": "tts_audio",
@@ -349,12 +355,17 @@ class LocalWSChannel:
         finally:
             self._connections.pop(chat_id, None)
             await get_broadcaster().unregister(websocket)
+            if self.agent_loop.layered_memory:
+                self.agent_loop._schedule_background(
+                    self.agent_loop.end_session(f"local_ws:{chat_id}")
+                )
             # Phase 3: WS 断开时将会话加入记忆提取队列（异步，< 1ms）
             try:
                 from memory.fact_memory import enqueue_memory_job
                 from config import get_config
                 _cfg = get_config()
                 _db = str(Path(_cfg.data_dir) / "app.db")
-                enqueue_memory_job(chat_id, _db)
+                if not self.agent_loop.layered_memory:
+                    enqueue_memory_job(chat_id, _db)
             except Exception as _e:
                 logger.debug(f"[WS] 记忆排队跳过: {_e}")

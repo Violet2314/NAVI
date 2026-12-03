@@ -79,6 +79,8 @@ class ExperienceLearner:
 
         feedback: FeedbackType.ACCEPT / REJECT / IGNORE
         """
+        if feedback not in (FeedbackType.ACCEPT, FeedbackType.REJECT, FeedbackType.IGNORE):
+            raise ValueError("Feedback must be accept, reject or ignore")
         info = self._pending_feedback.pop(event_id, None)
         if not info:
             logger.debug(f"No pending event for {event_id}, skip")

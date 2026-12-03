@@ -114,8 +114,9 @@ class SessionManager:
     Sessions are stored as JSONL files in the sessions directory.
     """
 
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, *, persistent: bool = True):
         self.workspace = workspace
+        self.persistent = persistent
         self.sessions_dir = ensure_dir(self.workspace / "sessions")
         self.legacy_sessions_dir = get_legacy_sessions_dir()
         self._cache: dict[str, Session] = {}
@@ -143,7 +144,7 @@ class SessionManager:
         if key in self._cache:
             return self._cache[key]
 
-        session = self._load(key)
+        session = self._load(key) if self.persistent else None
         if session is None:
             session = Session(key=key)
 
@@ -199,6 +200,9 @@ class SessionManager:
 
     def save(self, session: Session) -> None:
         """Save a session to disk (JSONL) and sync metadata to SQLite (Phase 2)."""
+        self._cache[session.key] = session
+        if not self.persistent:
+            return  # L0: in-process history only; execution traces are separate.
         path = self._get_session_path(session.key)
 
         with open(path, "w", encoding="utf-8") as f:
@@ -244,6 +248,15 @@ class SessionManager:
     def invalidate(self, key: str) -> None:
         """Remove a session from the in-memory cache."""
         self._cache.pop(key, None)
+
+    def end(self, key: str) -> list[dict[str, Any]]:
+        """Detach L0 before asynchronous extraction; reconnections start empty."""
+        session = self._cache.pop(key, None)
+        if session is None:
+            return []
+        messages = list(session.messages)
+        session.clear()
+        return messages
 
     def list_sessions(self) -> list[dict[str, Any]]:
         """

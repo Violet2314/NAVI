@@ -69,6 +69,7 @@ from api.soul_routes import soul_router
 from api.chat_routes import router as chat_router
 from api.tts_routes import tts_router
 from api.wechat_routes import router as wechat_router
+from api.runtime_routes import router as runtime_router
 from collector.daemon import start_collector
 from blacklist.monitor import BlacklistMonitor
 
@@ -341,6 +342,12 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"⚠️  WeChat 频道初始化失败（不影响核心功能）: {e}")
 
+    app.state.agent_loop = _agent_loop
+    if _agent_loop and _agent_loop.layered_memory:
+        try:
+            await _agent_loop.layered_memory.refresh_catalog()
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Memory catalog refresh deferred: %s", exc)
     print("✅ Navi Backend 启动成功，采集已开始")
 
     yield  # ── 服务运行中 ──────────────────────────────────────────────────────
@@ -377,6 +384,7 @@ app.include_router(soul_router)
 app.include_router(chat_router)
 app.include_router(tts_router)
 app.include_router(wechat_router)
+app.include_router(runtime_router)
 
 # ── 挂载 media 静态文件目录（图片持久化存储）──────────────────
 from fastapi.staticfiles import StaticFiles
@@ -403,6 +411,15 @@ async def health():
             "screenshot_capture": _screenshot_capture.get_stats(),
         })
     return {"status": "ok"}
+
+
+@app.websocket("/ws/voice")
+async def ws_voice(websocket: WebSocket, chat_id: str = "local"):
+    if _agent_loop is None:
+        await websocket.close(code=1013, reason="AgentLoop 未初始化")
+        return
+    from voice.realtime import RealtimeVoiceSession
+    await RealtimeVoiceSession(_agent_loop, get_config().voice).handle(websocket, chat_id)
 
 
 if __name__ == "__main__":

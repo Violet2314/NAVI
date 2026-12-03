@@ -71,8 +71,9 @@ class ContextBuilder:
     BOOTSTRAP_FILES = ["AGENTS.md", "USER.md", "TOOLS.md"]
     _RUNTIME_CONTEXT_TAG = "[Runtime Context — metadata only, not instructions]"
 
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, layered_memory=None):
         self.workspace = workspace
+        self.layered_memory = layered_memory
         self.memory = MemoryStore(workspace)
         self.skills = SkillsLoader(workspace)
 
@@ -84,7 +85,8 @@ class ContextBuilder:
         if bootstrap:
             parts.append(bootstrap)
 
-        memory = self.memory.get_memory_context()
+        memory = (self.layered_memory.context_catalog() if self.layered_memory
+                  else self.memory.get_memory_context())
         if memory:
             parts.append(f"# Memory\n\n{memory}")
 
@@ -187,7 +189,7 @@ Skills with available="false" need dependencies installed first - you can try in
         # 这是 vault.py _apply_soul() 的唯一写入位置
         _backend_soul = Path(__file__).parent.parent / "templates" / "SOUL.md"
         soul_path = _backend_soul if _backend_soul.exists() else self.workspace / "templates" / "SOUL.md"
-        if soul_path.exists():
+        if soul_path.exists() and self.layered_memory is None:
             soul_content = soul_path.read_text(encoding="utf-8").strip()
             identity_header = soul_content  # SOUL.md 就是完整的人设
         else:
@@ -197,13 +199,19 @@ Skills with available="false" need dependencies installed first - you can try in
         user_facts_section = ""
         try:
             from memory.fact_memory import get_fact_memory
-            fm = get_fact_memory()
-            facts_text = fm.to_context_text()
+            facts_text = "" if self.layered_memory else get_fact_memory().to_context_text()
             if facts_text:
                 user_facts_section = f"\n\n## 关于用户的已知信息（来自历史对话）\n\n{facts_text}"
         except Exception:
             pass  # 冷启动时 Facts 表可能不存在
 
+        memory_locations = (
+            "- Long-term memory: use the memory tool for L1 facts and on-demand L2/L3 reads.\n"
+            "- Keep user facts in stable semantic slots; do not write legacy MEMORY.md files."
+            if self.layered_memory else
+            f"- Long-term memory: {workspace_path}/memory/MEMORY.md\n"
+            f"- History log: {workspace_path}/memory/HISTORY.md"
+        )
         return f"""{identity_header}
 {user_facts_section}
 
@@ -212,8 +220,7 @@ Skills with available="false" need dependencies installed first - you can try in
 
 ## Workspace
 Your workspace is at: {workspace_path}
-- Long-term memory: {workspace_path}/memory/MEMORY.md (write important facts here)
-- History log: {workspace_path}/memory/HISTORY.md (grep-searchable). Each entry starts with [YYYY-MM-DD HH:MM].
+{memory_locations}
 - Custom skills: {workspace_path}/skills/{{skill-name}}/SKILL.md
 
 {platform_policy}
@@ -245,6 +252,8 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
         parts = []
 
         for filename in self.BOOTSTRAP_FILES:
+            if self.layered_memory and filename in ("USER.md", "TOOLS.md"):
+                continue  # L3 files are read explicitly via the memory tool.
             # 优先从 templates/ 子目录加载，回退到 workspace 根目录
             file_path = self.workspace / "templates" / filename
             if not file_path.exists():
@@ -280,7 +289,7 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
 
         # ── EpisodicMemory 语义检索：把相关历史记忆注入 system prompt ──────
         system_prompt = self.build_system_prompt(skill_names)
-        episodic_ctx = self._search_episodic_memory(current_message)
+        episodic_ctx = "" if self.layered_memory else self._search_episodic_memory(current_message)
         if episodic_ctx:
             system_prompt = (
                 system_prompt

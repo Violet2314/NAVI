@@ -1,5 +1,9 @@
 # Navi 记忆系统架构
 
+默认聊天记忆现采用 **L0 Conversation → L1 Atom → L2 Scenario → L3 Persona**。入口为 `layers.py`，本地原子记忆在 `atom_store.py`，Tencent MemoryCore v3 适配器在 `tencent_backend.py`。说明与配置见 [../ARCHITECTURE.md](../ARCHITECTURE.md)。
+
+以下记录保留的旧 FactMemory / EpisodicMemory 路径，用于旧数据、活动采集，以及关闭 `layered_memory.enabled` 时的兼容模式。四层模式不会自动加载这里的全部事实与 MEMORY.md。
+
 ## SSOT（唯一权威）
 
 | 数据类型 | SSOT 位置 | 写入路径 | 读取路径 |

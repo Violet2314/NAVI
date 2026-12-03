@@ -103,6 +103,8 @@ backend/templates/USER.md
 backend/sessions/
 backend/screenshot.png
 backend/temp_screenshot.png
+backend/evaluation/results/
+backend/traces/
 *.tmp
 *.temp
 

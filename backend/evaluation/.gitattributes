@@ -1,0 +1,2 @@
+cases/*.jsonl text eol=lf
+cases/snapshots/** -text
