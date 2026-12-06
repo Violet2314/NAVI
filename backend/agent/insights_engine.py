@@ -21,6 +21,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections import Counter
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -55,7 +56,7 @@ class InsightsEngine:
         """
         cutoff = time.time() - days * 86400
 
-        with self._conn() as conn:
+        with closing(self._conn()) as conn:
             sessions = self._get_sessions(conn, cutoff)
             tool_usage = self._get_tool_usage(conn, cutoff)
             activity = self._get_activity_patterns(conn, cutoff)
@@ -274,7 +275,7 @@ def record_tool_call(
     在 loop.py 每次工具调用完成后调用。
     """
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute(
                 """INSERT INTO tool_call_log (session_id, tool_name, called_at, success, duration_ms)
                    VALUES (?, ?, ?, ?, ?)""",
@@ -320,7 +321,7 @@ def record_skill_use(
     if not skill_name:
         return
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute(
                 """INSERT INTO skill_usage_log (skill_name, used_at, success, session_id)
                    VALUES (?, ?, ?, ?)""",
@@ -351,7 +352,7 @@ def get_skill_usage_stats(
     """
     cutoff = time.time() - days * 86400
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """SELECT skill_name,
@@ -395,7 +396,7 @@ def upsert_agent_session(
     """
     try:
         now = time.time()
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute(
                 """INSERT INTO agent_sessions
                    (id, started_at, ended_at, message_count, tool_call_count, model, source)
@@ -443,7 +444,7 @@ async def maybe_run_deep_analysis(db_path: str, llm_chat_fn) -> str | None:
     TRIGGER_COUNT = 50
 
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             # 检查累计工具调用数是否达到触发阈值
             row = conn.execute("SELECT COUNT(*) FROM tool_call_log").fetchone()
             total = row[0] if row else 0

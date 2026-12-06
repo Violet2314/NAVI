@@ -8,9 +8,11 @@ import os
 import re
 import sys
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from weakref import WeakValueDictionary
 
 from loguru import logger
 from llm_constants import AGENT_CONTEXT_WINDOW_TOKENS
@@ -23,6 +25,7 @@ from agent.skills import BUILTIN_SKILLS_DIR
 from agent.tools.filesystem import EditFileTool, ListDirTool, ReadFileTool, WriteFileTool
 from agent.tools.message import MessageTool
 from agent.tools.registry import ToolRegistry
+from agent.tools.routing import RoutedTool
 from agent.tools.shell import ExecTool
 from agent.tools.spawn import SpawnTool
 from agent.tools.web import WebFetchTool, WebSearchTool
@@ -163,7 +166,10 @@ class AgentLoop:
         self._background_tasks: list[asyncio.Task] = []
         # per-session 锁：不同会话（本地/微信/钉钉/cron）可以并发处理
         # 同一会话内消息仍然串行，防止上下文乱序
-        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._current_session_key: ContextVar[str | None] = ContextVar("agent_session_key", default=None)
+        self._pending_finalizations: dict[str, asyncio.Task] = {}
+        self._statistics_lock = asyncio.Lock()
         self.memory_consolidator = MemoryConsolidator(
             workspace=workspace,
             provider=provider,
@@ -231,12 +237,19 @@ class AgentLoop:
         finally:
             self._mcp_connecting = False
 
-    def _set_tool_context(self, channel: str, chat_id: str, message_id: str | None = None) -> None:
-        """Update context for all tools that need routing info."""
-        for name in ("message", "spawn", "cron", "proactive"):
-            if tool := self.tools.get(name):
-                if hasattr(tool, "set_context"):
-                    tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
+    @contextmanager
+    def _tool_context(self, channel: str, chat_id: str, message_id: str | None, session_key: str):
+        """Bind shared tools for this turn and restore them on errors or cancellation."""
+        with ExitStack() as stack:
+            for name in ("message", "spawn", "cron", "proactive"):
+                tool = self.tools.get(name)
+                if isinstance(tool, RoutedTool):
+                    stack.enter_context(tool.bind_context(channel, chat_id, message_id, session_key=session_key))
+            token = self._current_session_key.set(session_key)
+            try:
+                yield
+            finally:
+                self._current_session_key.reset(token)
 
     @staticmethod
     def _strip_think(text: str | None) -> str | None:
@@ -399,11 +412,12 @@ class AgentLoop:
                                name=tool_call.name, output=result, success=_tool_ok,
                                duration_ms=int((time.monotonic() - _t_start) * 1000))
                         # ── Phase 2: 记录工具调用日志 ────────────────────
-                        if getattr(self, "_db_path", None) and getattr(self, "_current_session_key", None):
+                        session_key = self._current_session_key.get()
+                        if self._db_path and session_key:
                             _dur = int((time.monotonic() - _t_start) * 1000)
                             record_tool_call(
                                 self._db_path,
-                                self._current_session_key,
+                                session_key,
                                 tool_call.name,
                                 success=_tool_ok,
                                 duration_ms=_dur,
@@ -422,7 +436,7 @@ class AgentLoop:
                                             self._db_path,
                                             _skill_name,
                                             success=_tool_ok,
-                                            session_id=self._current_session_key,
+                                            session_id=session_key,
                                         )
                             except Exception:
                                 pass
@@ -670,38 +684,37 @@ class AgentLoop:
 
     def _get_session_lock(self, session_key: str) -> asyncio.Lock:
         """获取（或创建）指定 session 的独立锁。"""
-        if session_key not in self._session_locks:
-            self._session_locks[session_key] = asyncio.Lock()
-        return self._session_locks[session_key]
+        lock = self._session_locks.get(session_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[session_key] = lock
+        return lock
 
     async def _dispatch(self, msg: InboundMessage) -> None:
-        """Process a message under a per-session lock (allows concurrent sessions)."""
-        lock = self._get_session_lock(msg.session_key)
-        async with lock:
-            try:
-                response = await self._process_message(msg)
-                if response is not None:
-                    await self.bus.publish_outbound(response)
-                elif msg.channel == "cli":
-                    await self.bus.publish_outbound(OutboundMessage(
-                        channel=msg.channel, chat_id=msg.chat_id,
-                        content="", metadata=msg.metadata or {},
-                    ))
-            except asyncio.CancelledError:
-                logger.info("Task cancelled for session {}", msg.session_key)
-                raise
-            except Exception:
-                logger.exception("Error processing message for session {}", msg.session_key)
+        """Deliver the result; all entry points serialize inside _process_message."""
+        try:
+            response = await self._process_message(msg)
+            if response is not None:
+                await self.bus.publish_outbound(response)
+            elif msg.channel == "cli":
                 await self.bus.publish_outbound(OutboundMessage(
                     channel=msg.channel, chat_id=msg.chat_id,
-                    content="Sorry, I encountered an error.",
+                    content="", metadata=msg.metadata or {},
                 ))
+        except asyncio.CancelledError:
+            logger.info("Task cancelled for session {}", msg.session_key)
+            raise
+        except Exception:
+            logger.exception("Error processing message for session {}", msg.session_key)
+            await self.bus.publish_outbound(OutboundMessage(
+                channel=msg.channel, chat_id=msg.chat_id,
+                content="Sorry, I encountered an error.",
+            ))
 
     async def close_mcp(self) -> None:
         """Drain pending background archives, then close MCP connections."""
-        if self._background_tasks:
-            await asyncio.gather(*self._background_tasks, return_exceptions=True)
-            self._background_tasks.clear()
+        while self._background_tasks:
+            await asyncio.gather(*tuple(self._background_tasks), return_exceptions=True)
         if self._mcp_stack:
             try:
                 await self._mcp_stack.aclose()
@@ -709,11 +722,16 @@ class AgentLoop:
                 pass  # MCP SDK cancel scope cleanup is noisy but harmless
             self._mcp_stack = None
 
-    def _schedule_background(self, coro) -> None:
+    def _schedule_background(self, coro) -> asyncio.Task:
         """Schedule a coroutine as a tracked background task (drained on shutdown)."""
         task = asyncio.create_task(coro)
         self._background_tasks.append(task)
-        task.add_done_callback(self._background_tasks.remove)
+        def completed(done):
+            self._background_tasks.remove(done)
+            if not done.cancelled() and done.exception():
+                logger.warning("Background operation failed: {}", done.exception())
+        task.add_done_callback(completed)
+        return task
 
     def stop(self) -> None:
         """Stop the agent loop."""
@@ -729,18 +747,46 @@ class AgentLoop:
         return response
 
     @traced("memory_finalize")
-    async def end_session(self, session_key: str) -> dict:
-        if self.layered_memory:
-            snapshot = self.sessions.end(session_key)
-            record("l0_cleared", session_key=session_key, message_count=len(snapshot))
-            try:
-                await self.layered_memory.finalize(session_key, snapshot, self.provider)
-                return {"cleared": True, "memory_saved": True}
-            except Exception as exc:
-                record("memory_finalize_failed", session_key=session_key, error=str(exc))
-                logger.warning("L0 cleared; memory extraction failed for {}: {}", session_key, exc)
-                return {"cleared": True, "memory_saved": False, "error": str(exc)}
-        return {"cleared": False, "reason": "layered_memory_disabled"}
+    async def end_session(self, session_key: str, *, can_end: Callable[[], bool] | None = None,
+                          background: bool = False) -> dict:
+        if not self.layered_memory:
+            return {"cleared": False, "reason": "layered_memory_disabled"}
+        async with self._get_session_lock(session_key):
+            if can_end is not None and not can_end():
+                return {"cleared": False, "reason": "session_reconnected"}
+            task = self._detach_and_finalize(session_key)
+        if background:
+            return {"cleared": True, "memory_saved": None, "memory_pending": True}
+        # Extraction belongs to the detached snapshot, even if its caller disconnects.
+        return await asyncio.shield(task)
+
+    def _detach_and_finalize(self, session_key: str) -> asyncio.Task:
+        """Called under the session lock; queue snapshots in their original end order."""
+        snapshot = self.sessions.end(session_key)
+        record("l0_cleared", session_key=session_key, message_count=len(snapshot))
+        previous = self._pending_finalizations.get(session_key)
+
+        async def finalize():
+            if previous:
+                await asyncio.gather(asyncio.shield(previous), return_exceptions=True)
+            # A disconnected caller's trace may already be finished. Extraction
+            # gets its own child trace rather than appending after run_finished.
+            with self.trace_store.run("memory_extract", session_key=session_key, message_count=len(snapshot)):
+                try:
+                    await self.layered_memory.finalize(session_key, snapshot, self.provider)
+                    record("memory_finalize_completed", session_key=session_key)
+                    return {"cleared": True, "memory_saved": True}
+                except Exception as exc:
+                    record("memory_finalize_failed", session_key=session_key, error=str(exc))
+                    logger.warning("L0 cleared; memory extraction failed for {}: {}", session_key, exc)
+                    return {"cleared": True, "memory_saved": False, "error": str(exc)}
+        task = self._schedule_background(finalize())
+        self._pending_finalizations[session_key] = task
+        def completed(done):
+            if self._pending_finalizations.get(session_key) is done:
+                del self._pending_finalizations[session_key]
+        task.add_done_callback(completed)
+        return task
 
     @traced("agent")
     async def _process_message(
@@ -749,7 +795,21 @@ class AgentLoop:
         session_key: str | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
-        """Process a single inbound message and return the response."""
+        """Serialize every entry point by the actual conversation, including system results."""
+        channel, chat_id = msg.channel, msg.chat_id
+        if channel == "system":
+            channel, chat_id = msg.chat_id.split(":", 1) if ":" in msg.chat_id else ("cli", msg.chat_id)
+        key = session_key or msg.session_key_override or (
+            f"{channel}:{chat_id}" if msg.channel == "system" else msg.session_key
+        )
+        async with self._get_session_lock(key):
+            with self._tool_context(channel, chat_id, msg.metadata.get("message_id"), key):
+                return await self._process_message_unlocked(msg, session_key=key, on_progress=on_progress)
+
+    async def _process_message_unlocked(
+        self, msg: InboundMessage, session_key: str,
+        on_progress: Callable[..., Awaitable[None]] | None = None,
+    ) -> OutboundMessage | None:
         if proactive_tool := self.tools.get('proactive'):
             proactive_tool.set_interactive(msg.channel in {'local_ws', 'voice', 'cli'},
                                           msg.metadata.get('raw_user_text', msg.content))
@@ -758,11 +818,10 @@ class AgentLoop:
             channel, chat_id = (msg.chat_id.split(":", 1) if ":" in msg.chat_id
                                 else ("cli", msg.chat_id))
             logger.info("Processing system message from {}", msg.sender_id)
-            key = f"{channel}:{chat_id}"
+            key = session_key
             session = self.sessions.get_or_create(key)
             if not self.layered_memory:
                 await self.memory_consolidator.maybe_consolidate_by_tokens(session)
-            self._set_tool_context(channel, chat_id, msg.metadata.get("message_id"))
             history = session.get_history(max_messages=0)
             # Subagent results should be assistant role, other system messages use user role
             current_role = "assistant" if msg.sender_id == "subagent" else "user"
@@ -805,7 +864,7 @@ class AgentLoop:
         cmd = msg.content.strip().lower()
         if cmd == "/new":
             if self.layered_memory:
-                await self.end_session(key)
+                await asyncio.shield(self._detach_and_finalize(key))
                 return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id,
                                        content="New session started.")
             snapshot = session.messages[session.last_consolidated:]
@@ -832,10 +891,6 @@ class AgentLoop:
         if not self.layered_memory:
             await self.memory_consolidator.maybe_consolidate_by_tokens(session)
 
-        # ── Phase 2: 设置当前 session key（供工具调用日志使用）──────────────
-        self._current_session_key = key
-
-        self._set_tool_context(msg.channel, msg.chat_id, msg.metadata.get("message_id"))
         if message_tool := self.tools.get("message"):
             if isinstance(message_tool, MessageTool):
                 message_tool.start_turn()
@@ -894,14 +949,12 @@ class AgentLoop:
         is_message_tool_sent = (
             (mt := self.tools.get("message"))
             and isinstance(mt, MessageTool)
-            and mt._sent_in_turn
+            and mt.sent_in_turn
         )
 
-        # ── 所有持久化/后台工作放到 background，不阻塞 return ──────────
+        # Archives and statistics are deferred; conversation history commits below.
         async def _post_process():
             if not self.layered_memory:
-                self._save_turn(session, all_msgs, 1 + len(history))
-                self.sessions.save(session)
                 self._schedule_background(self.memory_consolidator.maybe_consolidate_by_tokens(session))
                 # Legacy memory lifecycle; layered L0 ends explicitly instead.
                 self._schedule_background(self.memory_consolidator.on_session_end(session, self.workspace))
@@ -911,18 +964,24 @@ class AgentLoop:
                     1 for m in all_msgs[1 + len(history):]
                     if m.get("role") == "tool"
                 )
-                upsert_agent_session(
-                    self._db_path,
-                    key,
-                    message_count=len(session.messages),
-                    tool_call_count=tool_count,
-                    model=self.model,
-                    ended=True,
-                )
+                # Serialize deferred writes so an older slow write cannot replace
+                # newer counters. Disk I/O must not block the event loop.
+                async with self._statistics_lock:
+                    await asyncio.to_thread(
+                        upsert_agent_session,
+                        self._db_path,
+                        key,
+                        message_count=message_count,
+                        tool_call_count=tool_count,
+                        model=self.model,
+                        ended=True,
+                    )
 
-        if self.layered_memory:
-            self._save_turn(session, all_msgs, 1 + len(history))
-            self.sessions.save(session)
+        # Commit the turn before releasing its lock. A background save can otherwise
+        # arrive after /new and resurrect the old conversation.
+        self._save_turn(session, all_msgs, 1 + len(history))
+        self.sessions.save(session)
+        message_count = len(session.messages)
         self._schedule_background(_post_process())
 
         if is_message_tool_sent:
@@ -985,6 +1044,5 @@ class AgentLoop:
         await self._connect_mcp()
         msg = InboundMessage(channel=channel, sender_id="user", chat_id=chat_id, content=content,
                              metadata={"model_override": model_override} if model_override else {})
-        async with self._get_session_lock(session_key):
-            response = await self._process_message(msg, session_key=session_key, on_progress=on_progress)
+        response = await self._process_message(msg, session_key=session_key, on_progress=on_progress)
         return response.content if response else ""

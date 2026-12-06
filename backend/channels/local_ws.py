@@ -13,11 +13,13 @@ import base64
 import json
 import logging
 import re
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bus.events import InboundMessage, OutboundMessage
 from bus.broadcaster import get_broadcaster
+from agent.tools.message import MessageTool
 
 if TYPE_CHECKING:
     from fastapi import WebSocket
@@ -81,7 +83,7 @@ class LocalWSChannel:
     def __init__(self, bus, agent_loop):
         self.bus = bus
         self.agent_loop = agent_loop
-        self._connections: dict[str, "WebSocket"] = {}   # chat_id → ws
+        self._connections: dict[str, set["WebSocket"]] = {}
 
     async def handle(self, websocket: "WebSocket", chat_id: str = "local"):
         """处理单个 WebSocket 连接的完整生命周期。"""
@@ -89,7 +91,13 @@ class LocalWSChannel:
         from api.chat_routes import save_message, ensure_session
 
         await websocket.accept()
-        self._connections[chat_id] = websocket
+        self._connections.setdefault(chat_id, set()).add(websocket)
+        tts_tasks: set[asyncio.Task] = set()
+
+        def start_tts(coro):
+            task = asyncio.create_task(coro)
+            tts_tasks.add(task)
+            task.add_done_callback(tts_tasks.discard)
         # 注册到全局广播器，让后端事件能推送到这个连接
         broadcaster = get_broadcaster()
         await broadcaster.register(websocket)
@@ -174,12 +182,11 @@ class LocalWSChannel:
                     media=media_list,
                     metadata={"raw_user_text": content},
                 )
-                # ── 拦截 message 工具的 _send_callback，收集 media 和文字 ──
+                # Capture this turn's local messages without mutating the shared tool.
                 _media_to_push: list[str] = []  # 收集 message 工具附带的 media 路径
                 _tool_sent_content: list[str] = []  # 收集 message 工具发送的文字内容
 
                 _msg_tool = self.agent_loop.tools.get("message")
-                _original_cb = getattr(_msg_tool, "_send_callback", None) if _msg_tool else None
 
                 async def _intercepted_send(out_msg: OutboundMessage) -> None:
                     """拦截 message 工具的发送，收集 media 和文字内容。"""
@@ -199,17 +206,12 @@ class LocalWSChannel:
                         _tool_sent_content.append(out_msg.content)
                     # 不调用原始 callback，因为 outbound 队列没人消费
 
-                if _msg_tool and hasattr(_msg_tool, "_send_callback"):
-                    _msg_tool._send_callback = _intercepted_send
-
-                try:
+                capture = (_msg_tool.capture(_intercepted_send, channel="local_ws", chat_id=chat_id)
+                           if isinstance(_msg_tool, MessageTool) else nullcontext())
+                with capture:
                     response = await self.agent_loop._process_message(
                         msg, on_progress=on_progress
                     )
-                finally:
-                    # 恢复原始 callback
-                    if _msg_tool and _original_cb is not None:
-                        _msg_tool._send_callback = _original_cb
 
                 # ── 收集所有 media 路径（来自 response 或拦截到的 message 工具）──
                 all_media_paths: list[str] = list(_media_to_push)
@@ -260,6 +262,8 @@ class LocalWSChannel:
                         _tts_clean = _clean
                         async def _do_tts_tool(speak=speak_reply, text=_tts_clean):
                             try:
+                                if not speak or not text.strip():
+                                    return
                                 from tts.manager import get_tts_manager
                                 tts_mgr = get_tts_manager()
                                 if speak and tts_mgr.enabled and text.strip():
@@ -271,7 +275,7 @@ class LocalWSChannel:
                                     }))
                             except Exception:
                                 pass
-                        asyncio.create_task(_do_tts_tool())
+                        start_tts(_do_tts_tool())
 
                     # 推送图片（/media/filename 相对路径，前端拼 API base）
                     if _persisted_filenames:
@@ -334,6 +338,8 @@ class LocalWSChannel:
                 # ── TTS 语音合成（后台并行，不阻塞）──────────────
                 async def _do_tts(speak=speak_reply, text=clean_content):
                     try:
+                        if not speak or not text.strip():
+                            return
                         from tts.manager import get_tts_manager
                         tts_mgr = get_tts_manager()
                         if speak and tts_mgr.enabled and text.strip():
@@ -349,16 +355,28 @@ class LocalWSChannel:
                     except Exception as tts_err:
                         logger.warning(f"[WS] TTS 合成失败（不影响对话）: {tts_err}")
 
-                asyncio.create_task(_do_tts())  # 后台并行执行
+                start_tts(_do_tts())
 
         except Exception as e:
             logger.info(f"[WS] 连接断开 chat_id={chat_id}: {e}")
         finally:
-            self._connections.pop(chat_id, None)
+            connections = self._connections.get(chat_id)
+            if connections is not None:
+                connections.discard(websocket)
+                if not connections:
+                    self._connections.pop(chat_id, None)
             await get_broadcaster().unregister(websocket)
-            if self.agent_loop.layered_memory:
-                self.agent_loop._schedule_background(
-                    self.agent_loop.end_session(f"local_ws:{chat_id}")
+            for task in tuple(tts_tasks):
+                task.cancel()
+            if tts_tasks:
+                await asyncio.gather(*tuple(tts_tasks), return_exceptions=True)
+            if self.agent_loop.layered_memory and not self._connections.get(chat_id):
+                # Check again *inside* the Agent lock: a replacement connection may
+                # arrive while cleanup waits for an in-flight turn. Detach before
+                # scheduling extraction so a later reconnect cannot be cleared.
+                await self.agent_loop.end_session(
+                    f"local_ws:{chat_id}", background=True,
+                    can_end=lambda: not self._connections.get(chat_id),
                 )
             # Phase 3: WS 断开时将会话加入记忆提取队列（异步，< 1ms）
             try:

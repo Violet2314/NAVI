@@ -1,22 +1,31 @@
 """User-controlled follow-ups and lasting reminder preferences, scoped by context."""
 import json
 import re
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
 
-from agent.tools.base import Tool
+from agent.tools.routing import RoutedTool
 
 
-class ProactiveTool(Tool):
+class ProactiveTool(RoutedTool):
     def __init__(self, engine_provider):
+        super().__init__()
         self._engine_provider = engine_provider
-        self._context = ContextVar('proactive_tool_context', default=('', ''))
         self._interactive = ContextVar('proactive_tool_interactive', default=False)
         self._request_text = ContextVar('proactive_tool_request', default='')
 
-    def set_context(self, channel: str, chat_id: str):
-        self._context.set((channel, chat_id))
+    @contextmanager
+    def bind_context(self, *args, **kwargs):
+        interactive = self._interactive.set(False)
+        request = self._request_text.set('')
+        try:
+            with super().bind_context(*args, **kwargs):
+                yield
+        finally:
+            self._request_text.reset(request)
+            self._interactive.reset(interactive)
 
     def set_interactive(self, active: bool, request_text: str = ''):
         self._interactive.set(active)
@@ -62,7 +71,8 @@ class ProactiveTool(Tool):
 
     async def execute(self, action: str, title='', at='', task_id='', topic='', enabled=None, **kwargs: Any):
         instance = self._engine_provider()
-        channel, chat_id = self._context.get()
+        route = self._route.get()
+        channel, chat_id = route.channel, route.chat_id
         if instance is None:
             return 'Error: proactive engine is unavailable'
         if channel not in {'local_ws', 'voice', 'cli'} or not chat_id:

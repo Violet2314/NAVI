@@ -945,7 +945,6 @@ class WeChatChannel:
             from agent.tools.message import MessageTool
             from bus.events import OutboundMessage as _OutboundMsg
             _msg_tool: Optional[MessageTool] = self.agent_loop.tools.get("message")  # type: ignore
-            _original_cb = getattr(_msg_tool, "_send_callback", None) if _msg_tool else None
             _wechat_sent_media: list[str] = []  # 记录已通过工具发出的文件
             _tool_db_contents: list[str] = []   # 工具发出的消息内容（供 outer 广播用）
 
@@ -980,20 +979,13 @@ class WeChatChannel:
                     )
                     _tool_db_contents.append(db_content)
                     logger.info(f"[WeChat] 工具消息已存 DB: {db_content[:30]}")
-                elif _original_cb:
-                    await _original_cb(out)
-
-            if _msg_tool:
-                _msg_tool._send_callback = _wechat_send  # type: ignore
-
-            try:
+            from contextlib import nullcontext
+            capture = (_msg_tool.capture(_wechat_send, channel="wechat", chat_id=WECHAT_DB_SESSION_ID)
+                       if isinstance(_msg_tool, MessageTool) else nullcontext())
+            with capture:
                 # AgentLoop 处理
                 response = await self.agent_loop._process_message(inbound)
                 reply = response.content if response else ""
-            finally:
-                # 还原 callback
-                if _msg_tool and _original_cb:
-                    _msg_tool._send_callback = _original_cb  # type: ignore
 
             # 清理情绪标签（兼容 `[EMOTION: xxx]` 带空格变体）
             from utils.helpers import strip_emotion_tag

@@ -15,7 +15,7 @@
 
 四层模式下，system prompt 只追加目录，单次工具返回默认限制为 6000 字符；不再自动注入全部 facts、旧 MEMORY.md 或 persona 正文。通用身份和 Agent 操作指令属于基础提示词。`semantic: false` 时只走 BM25，可用于离线评测。
 
-L0 在 `/new`、文本 WebSocket `session.end`、文本连接断开或实时语音会话关闭时清理。SQLite 聊天记录和 JSONL 执行轨迹作为产品历史/排障数据单独保留，不用来重新加载 L0。记忆提取失败会写入轨迹，显式结束接口返回 `memory_saved: false`。
+L0 在 `/new`、文本 WebSocket `session.end`、同一会话最后一个文本连接断开或实时语音会话关闭时清理。结束与普通消息共用会话锁；断线清理获取锁后重新检查连接，避免旧连接清空重连后的对话。先分离旧快照，再排队提取；同会话快照按结束顺序提取，已结束的 Session 不能被迟到的归档重新挂回。SQLite 聊天记录和 JSONL 执行轨迹作为产品历史/排障数据单独保留，不用来重新加载 L0。记忆提取失败会写入轨迹，显式结束接口返回 `memory_saved: false`。
 
 默认本地实现对会话原文提取 atoms/scenarios；已存在的事实槽名会提供给提取器。同槽只有一个当前值。向量索引写入失败保留 dirty 标记，后续检索重试；向量命中后从 SQLite 读取当前内容，避免召回已替换的旧事实。
 
@@ -93,6 +93,14 @@ tracing:
 - `GET /api/runtime/traces/{run_id}`：读取本地轨迹。
 - `GET /api/runtime/memory/catalog`：查看或刷新目录。
 - `POST /api/runtime/sessions/{chat_id}/end`：结束该本地文本会话 L0。
+
+### 会话并发与资源生命周期
+
+本地、消息总线、直接调用和后台结果在 `AgentLoop._process_message` 内统一获取实际会话锁；后台结果使用来源会话的 key。每轮结束前保存对话，后台归档不能恢复已经清理的会话。不同会话继续并行。
+
+`message / spawn / cron / proactive` 共用的工具对象使用 ContextVar 绑定本轮路由，正常结束、异常与取消时恢复作用域。消息工具的临时捕获仅接管指定目的地，其他目的地仍走默认发送器；本地与微信入口不再临时覆盖全局回调。工具和 skill 统计也按本轮会话归因。断开的文本连接取消其 TTS 工作；统计读写显式关闭 SQLite 连接。
+
+设计约束、反例和测试入口见 [session/LIFECYCLE.md](session/LIFECYCLE.md)。这里隔离的是个人桌面程序内的会话状态，长期记忆仍按本人的配置共享；已经执行的工具副作用不会因取消而撤销。
 
 评测入口与真实轨迹抽取步骤见 [evaluation/README.md](evaluation/README.md)。每条 case 包含固定输入、带 SHA-256 的环境快照和事先写好的通过条件。默认确定性规则，开放文本显式提供 LLM judge，支持和基线报告比较回归。
 

@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +32,7 @@ class Session:
     updated_at: datetime = field(default_factory=datetime.now)
     metadata: dict[str, Any] = field(default_factory=dict)
     last_consolidated: int = 0  # Number of messages already consolidated to files
+    closed: bool = field(default=False, repr=False)
 
     def add_message(self, role: str, content: str, **kwargs: Any) -> None:
         """Add a message to the session."""
@@ -200,6 +202,8 @@ class SessionManager:
 
     def save(self, session: Session) -> None:
         """Save a session to disk (JSONL) and sync metadata to SQLite (Phase 2)."""
+        if session.closed:
+            return  # A late archive must not reattach a retired L0 generation.
         self._cache[session.key] = session
         if not self.persistent:
             return  # L0: in-process history only; execution traces are separate.
@@ -230,7 +234,7 @@ class SessionManager:
             updated = session.updated_at.timestamp()
             msg_count = len(session.messages)
             tool_count = sum(1 for m in session.messages if m.get("role") == "tool")
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute(
                     """INSERT INTO agent_sessions
                        (id, started_at, ended_at, message_count, tool_call_count, source)
@@ -247,7 +251,8 @@ class SessionManager:
 
     def invalidate(self, key: str) -> None:
         """Remove a session from the in-memory cache."""
-        self._cache.pop(key, None)
+        if session := self._cache.pop(key, None):
+            session.closed = True
 
     def end(self, key: str) -> list[dict[str, Any]]:
         """Detach L0 before asynchronous extraction; reconnections start empty."""
@@ -256,6 +261,7 @@ class SessionManager:
             return []
         messages = list(session.messages)
         session.clear()
+        session.closed = True
         return messages
 
     def list_sessions(self) -> list[dict[str, Any]]:

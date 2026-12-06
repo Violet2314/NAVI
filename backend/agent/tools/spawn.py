@@ -2,26 +2,18 @@
 
 from typing import TYPE_CHECKING, Any
 
-from agent.tools.base import Tool
+from agent.tools.routing import RoutedTool
 
 if TYPE_CHECKING:
     from agent.subagent import SubagentManager
 
 
-class SpawnTool(Tool):
+class SpawnTool(RoutedTool):
     """Tool to spawn a subagent for background task execution."""
 
     def __init__(self, manager: "SubagentManager"):
+        super().__init__("cli", "direct")
         self._manager = manager
-        self._origin_channel = "cli"
-        self._origin_chat_id = "direct"
-        self._session_key = "cli:direct"
-
-    def set_context(self, channel: str, chat_id: str) -> None:
-        """Set the origin context for subagent announcements."""
-        self._origin_channel = channel
-        self._origin_chat_id = chat_id
-        self._session_key = f"{channel}:{chat_id}"
 
     @property
     def name(self) -> str:
@@ -54,10 +46,11 @@ class SpawnTool(Tool):
 
     async def execute(self, task: str, label: str | None = None, **kwargs: Any) -> str:
         """Spawn a subagent to execute the given task."""
+        route = self._route.get()
         return await self._manager.spawn(
             task=task,
             label=label,
-            origin_channel=self._origin_channel,
-            origin_chat_id=self._origin_chat_id,
-            session_key=self._session_key,
+            origin_channel=route.channel,
+            origin_chat_id=route.chat_id,
+            session_key=route.key,
         )
