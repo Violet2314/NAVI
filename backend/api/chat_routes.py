@@ -273,12 +273,13 @@ def save_message(
     content: str,
     tool_name: str | None = None,
     images: list[str] | None = None,
+    *, connection: sqlite3.Connection | None = None,
 ):
     """把一条消息写入 DB，并更新会话元数据（同步，在 asyncio 线程里调用用 run_in_executor）
     
     images: 持久化后的图片文件名列表（如 ['20260426_175200_a1b2c3.jpg']），序列化为 JSON 存储
     """
-    conn = _get_db()
+    conn = connection if connection is not None else _get_db()
     try:
         now = datetime.now().isoformat()
         images_json = json.dumps(images, ensure_ascii=False) if images else None
@@ -291,15 +292,17 @@ def save_message(
             "UPDATE chat_sessions SET updated_at=?, last_preview=?, message_count=message_count+1 WHERE id=?",
             (now, preview, session_id)
         )
-        conn.commit()
+        if connection is None:
+            conn.commit()
         return cursor.lastrowid
     finally:
-        conn.close()
+        if connection is None:
+            conn.close()
 
 
-def ensure_session(session_id: str, title: str = "新对话") -> str:
+def ensure_session(session_id: str, title: str = "新对话", *, connection: sqlite3.Connection | None = None) -> str:
     """确保 session_id 对应的会话存在，不存在则创建。返回 session_id。"""
-    conn = _get_db()
+    conn = connection if connection is not None else _get_db()
     try:
         row = conn.execute("SELECT id FROM chat_sessions WHERE id=?", (session_id,)).fetchone()
         if not row:
@@ -308,7 +311,9 @@ def ensure_session(session_id: str, title: str = "新对话") -> str:
                 "INSERT INTO chat_sessions (id, title, created_at, updated_at) VALUES (?,?,?,?)",
                 (session_id, title, now, now)
             )
-            conn.commit()
+            if connection is None:
+                conn.commit()
         return session_id
     finally:
-        conn.close()
+        if connection is None:
+            conn.close()

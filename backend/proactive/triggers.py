@@ -7,6 +7,8 @@ triggers.py — 触发器：检测"该主动的时刻"
 v2: TRIGGER_CONFIG 改为函数调用，确保运行时修改 constants 后能实时生效。
 """
 import logging
+import math
+from contextlib import closing
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -105,15 +107,19 @@ class TriggerDetector:
     - detect_deep(context) — System 2 调用，做深度分析
     """
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, clock=None):
+        self.now = clock or datetime.now
         self.db_path = db_path
         self._today_greeted_morning = False
         self._today_greeted_evening = False
         self._last_reset_date: Optional[str] = None
 
+    def _make_trigger(self, **kwargs):
+        return Trigger(timestamp=self.now(), **kwargs)
+
     def _reset_daily_flags(self):
         """每天重置日级标志"""
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = self.now().strftime("%Y-%m-%d")
         if self._last_reset_date != today:
             self._today_greeted_morning = False
             self._today_greeted_evening = False
@@ -138,7 +144,7 @@ class TriggerDetector:
 
         elif event_type == "blacklist_hit":
             cfg = TC[TriggerType.BLACKLIST]
-            triggers.append(Trigger(
+            triggers.append(self._make_trigger(
                 type=TriggerType.BLACKLIST,
                 urgency=cfg["urgency"],
                 context={"app": data.get("process_name", "unknown")},
@@ -149,7 +155,7 @@ class TriggerDetector:
                 cfg = TC[TriggerType.IDLE]
                 idle_min = data.get("seconds", 0) / 60
                 if idle_min >= cfg["threshold_minutes"]:
-                    triggers.append(Trigger(
+                    triggers.append(self._make_trigger(
                         type=TriggerType.IDLE,
                         urgency=cfg["urgency"],
                         context={"idle_minutes": round(idle_min, 1)},
@@ -159,14 +165,14 @@ class TriggerDetector:
             trigger_type = data.get("trigger_type", "emotion_shift")
             if trigger_type == "emotion_recovery":
                 cfg = TC[TriggerType.EMOTION_RECOVERY]
-                triggers.append(Trigger(
+                triggers.append(self._make_trigger(
                     type=TriggerType.EMOTION_RECOVERY,
                     urgency=cfg["urgency"],
                     context=data.get("context", {}),
                 ))
             else:
                 cfg = TC[TriggerType.EMOTION_SHIFT]
-                triggers.append(Trigger(
+                triggers.append(self._make_trigger(
                     type=TriggerType.EMOTION_SHIFT,
                     urgency=cfg["urgency"],
                     context=data.get("context", {}),
@@ -203,7 +209,7 @@ class TriggerDetector:
                     sorted(breakdown.items(), key=lambda x: x[1], reverse=True)
                 ) if breakdown else f"entertainment: {ent_sec}s"
 
-                triggers.append(Trigger(
+                triggers.append(self._make_trigger(
                     type=TriggerType.SLACKING,
                     urgency=cfg["urgency"],
                     context={
@@ -232,8 +238,12 @@ class TriggerDetector:
         """
         self._reset_daily_flags()
         triggers = []
-        now = datetime.now()
-        activities = context.get("recent_activities", [])
+        now = self.now()
+        activities = context.get("activity_timeline", context.get("recent_activities", []))
+
+        current = context.get("current_activity", {})
+        if current.get("process_name"):
+            triggers.extend(self._check_activity_change(current))
 
         # 1. 深夜关怀
         triggers.extend(self._check_late_night(now, activities))
@@ -261,9 +271,9 @@ class TriggerDetector:
                 started = act[4] if len(act) > 4 else ""
                 if started:
                     try:
-                        act_time = datetime.fromisoformat(started)
-                        if (now - act_time).total_seconds() < C.LATE_NIGHT_RECENT_SEC:
-                            return [Trigger(
+                        act_time = datetime.fromisoformat(started) + timedelta(seconds=max(0, act[3] or 0))
+                        if 0 <= (now - act_time).total_seconds() < C.LATE_NIGHT_RECENT_SEC:
+                            return [self._make_trigger(
                                 type=TriggerType.LATE_NIGHT,
                                 urgency=cfg["urgency"],
                                 context={"hour": now.hour, "minute": now.minute},
@@ -279,7 +289,7 @@ class TriggerDetector:
         cfg = get_trigger_config()[TriggerType.MORNING_GREET]
         if C.MORNING_GREET_START_HOUR <= now.hour <= C.MORNING_GREET_END_HOUR and activities:
             self._today_greeted_morning = True
-            return [Trigger(
+            return [self._make_trigger(
                 type=TriggerType.MORNING_GREET,
                 urgency=cfg["urgency"],
                 context={"hour": now.hour},
@@ -293,7 +303,7 @@ class TriggerDetector:
         cfg = get_trigger_config()[TriggerType.EVENING_GREET]
         if cfg["start_hour"] <= now.hour <= cfg["end_hour"]:
             self._today_greeted_evening = True
-            return [Trigger(
+            return [self._make_trigger(
                 type=TriggerType.EVENING_GREET,
                 urgency=cfg["urgency"],
                 context={"hour": now.hour},
@@ -309,34 +319,35 @@ class TriggerDetector:
         但如果中间插了30分钟娱乐，就重新计算。
         """
         cfg = get_trigger_config()[TriggerType.LONG_WORK]
-        threshold_sec = cfg["threshold_minutes"] * 60
-        # 允许的最大中断时长（秒）：短于此的非工作活动不打断连续工作计时
-        MAX_BREAK_SEC = 600  # 10 分钟
-
-        total_work_sec = 0
-        accumulated_break_sec = 0  # 当前连续中断累积
-
+        total_work_sec, accumulated_break_sec = 0.0, 0.0
+        cursor, first_work = self.now(), None
         for act in activities:
-            category = act[2] if len(act) > 2 else ""
-            duration = act[3] if len(act) > 3 else 0
-
-            if category in ("work", "learning"):
-                # 工作类活动：累加工作时长，重置中断累积
-                total_work_sec += duration
+            if len(act) < 5 or isinstance(act[3], bool) or not isinstance(act[3], (int, float)) or not math.isfinite(act[3]) or act[3] <= 0:
+                continue
+            try:
+                start = datetime.fromisoformat(act[4])
+                if start.tzinfo is not None or start > self.now():
+                    continue
+                end = start + timedelta(seconds=act[3])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if (cursor - end).total_seconds() > C.WORK_BREAK_SEC:
+                break
+            seconds = max(0.0, (min(cursor, end) - start).total_seconds())
+            if act[2] in ('work', 'learning'):
+                total_work_sec += seconds
                 accumulated_break_sec = 0
+                if seconds:
+                    first_work = start
             else:
-                # 非工作类活动：累积中断时间
-                accumulated_break_sec += duration
-                if accumulated_break_sec > MAX_BREAK_SEC:
-                    # 中断太久，停止往回算
+                accumulated_break_sec += seconds
+                if accumulated_break_sec > C.WORK_BREAK_SEC:
                     break
-
-        if total_work_sec >= threshold_sec:
-            return [Trigger(
-                type=TriggerType.LONG_WORK,
-                urgency=cfg["urgency"],
-                context={"work_minutes": round(total_work_sec / 60, 1)},
-            )]
+            cursor = min(cursor, start)
+        if total_work_sec >= cfg['threshold_minutes'] * 60:
+            return [self._make_trigger(type=TriggerType.LONG_WORK, urgency=cfg['urgency'],
+                context={'work_minutes': round(total_work_sec / 60, 1),
+                         'work_started_at': first_work.isoformat() if first_work else None})]
         return []
 
     def _check_periodic_chat(self) -> list[Trigger]:
@@ -345,18 +356,17 @@ class TriggerDetector:
         threshold_sec = cfg["threshold_hours"] * 3600
 
         try:
-            conn = sqlite3.connect(self.db_path)
-            row = conn.execute("""
-                SELECT MAX(created_at) FROM chat_messages
-                WHERE role IN ('user', 'assistant')
-            """).fetchone()
-            conn.close()
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                row = conn.execute("""
+                    SELECT MAX(created_at) FROM chat_messages
+                    WHERE role IN ('user', 'assistant')
+                """).fetchone()
 
             if row and row[0]:
                 last_chat = datetime.fromisoformat(row[0])
-                elapsed = (datetime.now() - last_chat).total_seconds()
+                elapsed = (self.now() - last_chat).total_seconds()
                 if elapsed >= threshold_sec:
-                    return [Trigger(
+                    return [self._make_trigger(
                         type=TriggerType.PERIODIC_CHAT,
                         urgency=cfg["urgency"],
                         context={"hours_since_chat": round(elapsed / 3600, 1)},

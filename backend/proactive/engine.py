@@ -17,7 +17,9 @@ engine.py — 主动对话引擎：后台循环，串联所有模块
 import asyncio
 import logging
 import sqlite3
-from datetime import datetime
+import uuid
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
@@ -28,6 +30,8 @@ from proactive.strategies import StrategySelector
 from proactive.generator import ProactiveMessageGenerator
 from proactive.dispatcher import Dispatcher
 from proactive.experience import ExperienceLearner
+from proactive.opportunities import OpportunityStore
+from proactive import constants as C
 from proactive.constants import (
     PATROL_INTERVAL_SEC, PATROL_INITIAL_DELAY_SEC,
     EVENT_CONSUME_TIMEOUT_SEC,
@@ -48,10 +52,11 @@ class ProactiveEngine:
     """
     主动对话引擎 — Navi 的"后台大脑"。
 
-    启动后在后台持续运行三个 async 任务：
+    启动后在后台持续运行四个 async 任务：
     1. _system1_consumer: 消费 Collector 回调事件
     2. _system2_patrol: 定时巡检 DB
     3. _buffer_flusher: 定期检查 ThoughtBuffer 并处理
+    4. _feedback_checker: 结算可见性超时及中性过期
 
     使用方式：
         engine = ProactiveEngine(...)
@@ -69,6 +74,7 @@ class ProactiveEngine:
         soul_content: str = "",
         patrol_interval: int = PATROL_INTERVAL_SEC,
         buffer_merge_window: int = BUFFER_MERGE_WINDOW_SEC,
+        context_provider=None,
     ):
         self.db_path = db_path
         from pathlib import Path
@@ -80,12 +86,17 @@ class ProactiveEngine:
         self.patrol_interval = patrol_interval
 
         # ── 子模块 ──
-        self.trigger_detector = TriggerDetector(db_path)
         self.thought_buffer = ThoughtBuffer(merge_window_sec=buffer_merge_window)
         self.gate = GateKeeper(db_path)
+        self.trigger_detector = TriggerDetector(db_path, clock=lambda: self.gate.now())
         self.strategies = StrategySelector(soul_content)
         self.generator = ProactiveMessageGenerator(llm_provider, soul_content)
         self.experience = ExperienceLearner(self.gate)
+        self.opportunities = OpportunityStore(self.gate)
+        self.context_provider = context_provider
+        self._current_activity = {}
+        self._owner = uuid.uuid4().hex
+        self._shutdown = False
         self.dispatcher = Dispatcher(ws_channel, session_manager, db_path, experience=self.experience)
         self._trigger_lock = asyncio.Lock()
         self._policy_revision = 0
@@ -101,13 +112,15 @@ class ProactiveEngine:
     # ═══════════════════════════════════════════════════════════════════
 
     async def start(self) -> None:
-        """启动引擎（三个后台任务）"""
+        """启动引擎（采集、巡检、候选与反馈四个后台任务）"""
         if self._running:
             logger.warning("ProactiveEngine already running")
             return
 
         self._loop = asyncio.get_running_loop()
         self._running = True
+        self._shutdown = False
+        self.opportunities.invalidate_context()
 
         self._tasks = [
             asyncio.create_task(self._system1_consumer(), name="proactive_s1"),
@@ -125,6 +138,8 @@ class ProactiveEngine:
     async def stop(self) -> None:
         """停止引擎"""
         self._running = False
+        self._shutdown = True
+        self._policy_revision += 1
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -194,6 +209,9 @@ class ProactiveEngine:
                 event_type, data = await asyncio.wait_for(
                     self._event_queue.get(), timeout=EVENT_CONSUME_TIMEOUT_SEC
                 )
+                self._refresh_context()
+                if event_type == 'emotion_shift' and data.get('trigger_type') == 'emotion_recovery':
+                    self.opportunities.resolve_topics({'emotion_shift'}, 'emotion_recovered')
                 triggers = self.trigger_detector.detect_realtime(event_type, data)
                 for trigger in triggers:
                     self.thought_buffer.add(trigger)
@@ -216,8 +234,7 @@ class ProactiveEngine:
 
         while self._running:
             try:
-                # 清除上轮的话题抑制
-                # 查 DB 获取最近活动
+                self._refresh_context()
                 context = self._gather_context_from_db()
                 triggers = self.trigger_detector.detect_deep(context)
                 for trigger in triggers:
@@ -239,9 +256,12 @@ class ProactiveEngine:
         while self._running:
             try:
                 if self.thought_buffer.is_ready():
-                    trigger = self.thought_buffer.flush()
-                    if trigger:
-                        await self._process_trigger(trigger)
+                    for trigger in self.thought_buffer.drain():
+                        self.opportunities.offer(trigger)
+                self._refresh_context()
+                for trigger in self.opportunities.due_followups():
+                    self.opportunities.offer(trigger)
+                await self._drain_opportunities()
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -273,102 +293,146 @@ class ProactiveEngine:
     # ═══════════════════════════════════════════════════════════════════
 
     @traced("proactive")
-    async def _process_trigger(self, trigger: Trigger) -> None:
+    async def _process_trigger(self, trigger: Trigger) -> str | None:
         async with self._trigger_lock:
-            await self._process_trigger_locked(trigger)
+            return await self._process_trigger_locked(trigger)
 
-    async def _process_trigger_locked(self, trigger: Trigger) -> None:
-        """门控 → 抑制检查 → 策略选择 → LLM 生成 → 分发 → 记录"""
-        logger.info(f"🔄 _process_trigger: type={trigger.type}, urgency={trigger.urgency:.2f}, context={trigger.context}")
+    async def _process_trigger_locked(self, trigger: Trigger) -> str | None:
+        self._refresh_context()
+        candidate_id = self.opportunities.offer(trigger)
+        if candidate_id:
+            candidate = self.opportunities.claim(self._owner, candidate_id)
+            if candidate:
+                await self._run_candidate(candidate)
+        return candidate_id
 
-        # 1. 门控：该不该说？（纯规则，零 token）
-        self.experience.check_timeouts()
-        passed, reason = self.gate.should_speak(trigger)
-        if passed and self.experience.has_pending_delivery():
-            passed, reason = False, "awaiting_feedback"
+    def _refresh_context(self):
+        if self.context_provider is None:
+            return
+        try:
+            snapshot = self.context_provider()
+            if not snapshot:
+                self._current_activity = {}
+                self.opportunities.invalidate_context()
+                return
+            self.opportunities.observe(snapshot)
+            self._current_activity = dict(snapshot)
+        except Exception as exc:
+            self._current_activity = {}
+            self.opportunities.invalidate_context()
+            logger.debug('Proactive context unavailable: %s', exc)
+
+    async def _drain_opportunities(self, batch_size: int = 2):
+        async with self._trigger_lock:
+            for _ in range(batch_size):
+                candidate = self.opportunities.claim(self._owner)
+                if not candidate:
+                    break
+                await self._run_candidate(candidate)
+
+    def _delivery_allowed(self, candidate_id, trigger, revision) -> bool:
+        self._refresh_context()
+        event_id = f'opportunity_{candidate_id}'
+        if self._shutdown or revision != (self._policy_revision, self.opportunities.runtime()['revision']):
+            return False
+        if not self.opportunities.may_start_transport(candidate_id, self._owner, event_id):
+            return False
+        current, _ = self.opportunities.valid_condition(self.opportunities.get(candidate_id))
+        return current and self.opportunities.availability()[0] and self.gate.should_speak(trigger, delivery_id=event_id)[0]
+
+    @traced('proactive_opportunity')
+    async def _run_candidate(self, candidate: dict):
         from observability.trace import record
-        record("gate_decision", stage="rules", passed=passed, reason=reason)
-        if not passed:
-            logger.info(f"🚫 Gate blocked: {trigger.type} ({reason})")
-            return
-        revision = self._policy_revision
-
-        # 2. 话题抑制检查：上轮 ACCEPT 过的话题不再提
-        if self.experience.is_topic_suppressed(trigger.type):
-            logger.info(f"🔇 Topic suppressed: {trigger.type}")
-            return
-
-        logger.info(f"✅ Gate passed! Generating message for trigger={trigger.type}")
-
-        # 3. 策略选择：说什么类型的话？
-        context = self._gather_context_from_db()
-        should_speak, decision_reason = await self.generator.should_initiate(trigger, context)
-        record("gate_decision", stage="model", passed=should_speak, reason=decision_reason)
-        if not should_speak:
-            return
-        passed, reason = self.gate.should_speak(trigger)
-        if not passed or revision != self._policy_revision:
-            record("gate_decision", stage="before_generation", passed=False,
-                   reason=reason if not passed else "user_context_changed")
-            return
-        strategy = self.strategies.select(trigger, context)
-
-        # 4. LLM 生成：具体说什么？
-        message, emotion = await self.generator.generate(
-            strategy=strategy,
-            trigger=trigger,
-            context=context,
-            soul_content=self.soul_content,
-        )
-        passed, reason = self.gate.should_speak(trigger)
-        if not passed or revision != self._policy_revision or not message.strip():
-            record("gate_decision", stage="before_delivery", passed=False,
-                   reason=reason if not passed else "user_context_changed" if revision != self._policy_revision else "empty_generation")
-            return
-
-        # 5. 分发：推送前端 + 写入会话历史
-        event_id = await self.dispatcher.dispatch(
-            message=message,
-            trigger=trigger,
-            strategy=strategy,
-            emotion=emotion,
-            can_deliver=lambda: revision == self._policy_revision and not self.gate.is_silent,
-        )
-        if event_id is None:
-            return
-
-        # 6. 记录到门控（冷却计时）
-        self.gate.record_proactive(trigger.type, strategy)
-
-        # Event was registered before delivery, so fast UI receipts cannot race it.
-        record("proactive_sent", event_id=event_id, trigger=trigger.type, strategy=strategy, output=message)
-
-        logger.info(
-            f"✅ Proactive message sent: "
-            f"trigger={trigger.type}, strategy={strategy}, "
-            f"event_id={event_id}"
-        )
-
-    # ═══════════════════════════════════════════════════════════════════
-    #  上下文收集
-    # ═══════════════════════════════════════════════════════════════════
+        candidate_id = candidate['candidate_id']
+        trigger = Trigger(**{**candidate['trigger'], 'timestamp': datetime.fromisoformat(candidate['trigger']['timestamp'])})
+        try:
+            self._refresh_context()
+            current, reason = self.opportunities.valid_condition(candidate)
+            if not current:
+                self.opportunities.resolve_condition(candidate_id, reason)
+                return
+            self.experience.check_timeouts()
+            passed, reason = self.gate.should_speak(trigger)
+            if passed and self.experience.has_pending_delivery():
+                passed, reason = False, 'awaiting_feedback'
+            if passed:
+                passed, reason = self.opportunities.availability()
+            record('gate_decision', candidate_id=candidate_id, stage='rules', passed=passed, reason=reason)
+            if not passed:
+                if reason in {'topic_disabled', 'daily_limit'} or reason.startswith('urgency'):
+                    self.opportunities.finish(candidate_id, self._owner, 'dropped', reason)
+                elif reason.startswith('silent_mode'):
+                    self.opportunities.finish(candidate_id, self._owner, 'cancelled', 'quiet_requested')
+                else:
+                    self.opportunities.defer(candidate_id, self._owner, reason)
+                return
+            if not self.opportunities.reserve_model_budget(candidate_id, self._owner):
+                if candidate['attempts'] >= C.OPPORTUNITY_MAX_ATTEMPTS:
+                    self.opportunities.finish(candidate_id, self._owner, 'dropped', 'attempt_limit')
+                else:
+                    self.opportunities.defer(candidate_id, self._owner, 'model_budget')
+                return
+            revision = self._policy_revision, self.opportunities.runtime()['revision']
+            context = self._gather_context_from_db()
+            context['availability'] = {'ready': True, 'reason': 'available'}
+            decision = await asyncio.wait_for(self.generator.assess(trigger, context), timeout=C.PROACTIVE_MODEL_TIMEOUT_SEC)
+            self.opportunities.save_decision(candidate_id, self._owner, decision.model_dump())
+            if not self._delivery_allowed(candidate_id, trigger, revision):
+                self.opportunities.defer(candidate_id, self._owner, 'context_changed')
+                return
+            if decision.action == 'abstain':
+                self.opportunities.finish(candidate_id, self._owner, 'dropped', decision.reason)
+                return
+            if decision.action == 'defer':
+                self.opportunities.defer(candidate_id, self._owner, decision.reason, decision.defer_seconds)
+                return
+            if decision.helpfulness < C.OPPORTUNITY_MIN_HELPFULNESS:
+                self.opportunities.finish(candidate_id, self._owner, 'dropped', 'low_expected_benefit')
+                return
+            context['proposal'] = decision.model_dump()
+            strategy = self.strategies.select(trigger, context)
+            message, emotion = await asyncio.wait_for(self.generator.generate(strategy=strategy, trigger=trigger,
+                context=context, soul_content=self.soul_content), timeout=C.PROACTIVE_MODEL_TIMEOUT_SEC)
+            if not message.strip():
+                self.opportunities.defer(candidate_id, self._owner, 'generation_unavailable')
+                return
+            if not self._delivery_allowed(candidate_id, trigger, revision):
+                self.opportunities.defer(candidate_id, self._owner, 'context_changed')
+                return
+            mode = 'feed' if decision.action == 'store' else 'push'
+            event_id = await self.dispatcher.dispatch(message, trigger, strategy, emotion,
+                can_deliver=lambda: self._delivery_allowed(candidate_id, trigger, revision),
+                candidate_id=candidate_id, opportunities=self.opportunities, owner=self._owner, mode=mode)
+            if event_id:
+                record('proactive_published', candidate_id=candidate_id, event_id=event_id,
+                       delivery_mode=mode, output=message)
+            else:
+                self.opportunities.defer(candidate_id, self._owner, 'delivery_invalidated')
+        except asyncio.CancelledError:
+            self.opportunities.defer(candidate_id, self._owner, 'worker_stopped', 1)
+            raise
+        except Exception as exc:
+            record('opportunity_failed', candidate_id=candidate_id, error_type=type(exc).__name__)
+            logger.warning('Opportunity %s failed: %s', candidate_id, exc)
+            self.opportunities.defer(candidate_id, self._owner, 'preparation_failed')
 
     def _gather_context_from_db(self) -> dict:
         """从 SQLite 查询最近活动，并注入用户画像与实时状态，构建完整上下文。"""
         # ── 1. 窗口活动（原有逻辑）────────────────────────────────────────
         rows = []
         try:
-            conn = sqlite3.connect(self.db_path)
-            rows = conn.execute(f"""
+            lookback = max(DB_LOOKBACK_HOURS, C.LONG_WORK_THRESHOLD_MIN / 60 + 1)
+            cutoff = (self.gate.now() - timedelta(hours=lookback)).isoformat()
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                rows = conn.execute(f"""
                 SELECT process_name, window_title, app_category,
                        duration_sec, started_at
                 FROM window_activities
-                WHERE started_at > datetime('now', '-{DB_LOOKBACK_HOURS} hours')
+                WHERE datetime(COALESCE(ended_at,started_at)) > datetime(?)
                   AND is_synced != -1
                 ORDER BY started_at DESC
-                LIMIT {DB_LOOKBACK_LIMIT}
-            """).fetchall()
-            conn.close()
+                LIMIT 5000
+            """, (cutoff,)).fetchall()
         except Exception as e:
             logger.error(f"DB query failed: {e}")
 
@@ -391,9 +455,15 @@ class ProactiveEngine:
         except Exception as e:
             logger.debug(f"WorkingMemory 读取跳过: {e}")
 
+        current = self._current_activity
+        if current.get('started_at'):
+            rows.insert(0, (current.get('process_name',''), current.get('window_title',''),
+                           current.get('app_category',''), current.get('duration_sec',0), current['started_at']))
         return {
-            "recent_activities": rows,
-            "current_time": datetime.now().isoformat(),
+            "recent_activities": rows[:DB_LOOKBACK_LIMIT],
+            "activity_timeline": rows,
+            "current_activity": current,
+            "current_time": self.gate.now().isoformat(),
             "user_facts": user_facts,
             "working_summary": working_summary,
             "recent_feedback": [{key: item[key] for key in ('trigger_type', 'strategy', 'feedback', 'feedback_source', 'feedback_at')}
@@ -404,25 +474,52 @@ class ProactiveEngine:
     #  外部接口
     # ═══════════════════════════════════════════════════════════════════
 
-    def on_user_message(self, text: str, *, channel: str, chat_id: str, recipient_id: str = ""):
+    def on_user_message(self, text: str, *, channel: str, chat_id: str, recipient_id: str = "", event_id: str | None = None):
         self._policy_revision += 1
-        return self.experience.on_user_message(text, channel=channel, chat_id=chat_id, recipient_id=recipient_id)
+        self.opportunities.bump_revision()
+        self.opportunities.resolve_topics({'periodic_chat'}, 'conversation_resumed')
+        result = self.experience.on_user_message(text, channel=channel, chat_id=chat_id, recipient_id=recipient_id, event_id=event_id)
+        if self.gate.is_silent:
+            self.opportunities.cancel_pending('quiet_requested')
+            self.thought_buffer.clear()
+        from proactive.scope import preference_command
+        preference = preference_command(text)
+        if preference:
+            self.opportunities.resolve_topics({preference[0]}, 'preference_changed')
+        return result
 
     def submit_feedback(self, event_id: str, feedback: str, *, quiet_hours: float | None = None):
         result = self.experience.process_feedback(event_id, feedback, channel="local_ws", chat_id="__proactive__",
                                                   quiet_hours=quiet_hours)
         if result.get("applied"):
             self._policy_revision += 1
+            self.opportunities.bump_revision()
+            if quiet_hours is not None:
+                self.opportunities.cancel_pending('quiet_requested')
+                self.thought_buffer.clear()
         return result
 
     def set_quiet(self, hours: float):
         self.gate.enter_silent_mode(hours)
         self._policy_revision += 1
         self.thought_buffer.clear()
+        self.opportunities.cancel_pending('quiet_requested')
 
     def resume(self):
         self.gate.exit_silent_mode()
         self._policy_revision += 1
+        self.opportunities.bump_revision()
+
+    def set_topic_preference(self, topic: str, enabled: bool, *, source: str = 'explicit_ui'):
+        with self.gate.transaction():
+            result = self.gate.set_topic_preference(topic, enabled, source=source)
+            self._policy_revision += 1
+            self.opportunities.resolve_topics({topic}, 'preference_changed')
+        return result
+
+    def note_typing(self, seconds: int = 20):
+        self._policy_revision += 1
+        self.opportunities.note_activity(seconds)
 
     def get_stats(self) -> dict:
         """获取引擎状态（用于调试/API）"""
@@ -431,4 +528,6 @@ class ProactiveEngine:
             "buffer_size": self.thought_buffer.size,
             "pending_feedback": self.experience.get_pending_count(),
             "gate": self.gate.get_stats(),
+            "availability": dict(zip(('ready','reason'), self.opportunities.availability())),
+            "waiting_opportunities": len(self.opportunities.list(status='queued', limit=100)),
         }

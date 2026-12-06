@@ -1,74 +1,91 @@
 # Invariant Adversarial Review
 
-**Scope:** `b091af6` 之后的主动反馈、投递、门控、API、配置、前端入口与合成回归。日期：2026-12-06。由实施者按独立检查清单重新审阅，未使用外部审查者；不宣称它替代独立代码审查。
+**Scope:** proactive changes after `092105f`: opportunities, episodes, feedback revision ledger, routing, follow-ups, scoped tool, desktop controls and replay. Reviewed 2026-12-07. The implementer performed this checklist without an independent reviewer; this is not a claim of independent audit.
 
-**Claimed invariants:** 反馈必须归属于匹配的事件／渠道／收件人；同一事件不重复学习；事件结论与效果一起提交；静默生效后不再启动新的主动投递；不把不可见、跳过或静默默认学成内容厌恶；重启和迁移不丢失／重置学习时间。
+**Claimed invariants:** one opportunity per unresolved situation; expired, cancelled or superseded intents cannot start a new push; only the current lease owner can publish; event, chat history, budget and candidate state commit together; stronger feedback can replace an inference without removing other events; silent inbox entries never start push transports; explicit persistent opt-outs survive temporary decay.
 
-**Verdict:** CONCERNS。下述已发现的问题已修正并通过离线回归；保留边界公开列出。结论仅支持当前机制改动，不支持“用户体验已验证”或“完整目标架构已实现”。
+**Verdict:** CONCERNS. Concrete defects found while developing this change are fixed and covered below. Remaining assumptions are explicit. Passing deterministic cases supports these contracts, not a claim of optimal timing or model quality.
 
 ## Broken / Weak Invariants
 
-### 已修正：检查静默到实际开始广播之间存在等待窗口
+### Fixed: ended activity was mistaken for present activity
 
-- 攻击：生成后检查通过，广播等待连接锁；期间用户开启静默，旧广播随后启动。
-- 证据：`../bus/broadcaster.py:86` 的 `_guarded_send` 现在在调度后的协程内检查投递条件；`dispatcher.py` 将条件传递到文本和 TTS 广播。
-- 对称缺口：此前覆盖生成阶段变化，未覆盖运输开始前的锁与调度等待。
-- 回归：`test_quiet_while_waiting_for_broadcast_lock_prevents_starting_transport` 确认实际 `send_text` 和微信推送均未开始。已经交给传输层的请求不在可撤回保证内。
+- Attack: an activity callback describes an ended entertainment segment after the user has returned to work; an old reminder is generated for the app they just left.
+- Evidence: `main.py` supplies the current segment and input-idle snapshot; `engine.py` refreshes it before deciding and before starting transport. `opportunities.py` withdraws app-specific candidates after leaving the app and rejects a late idle callback after the user returns.
+- Missing symmetry: historical observation versus current condition, including after a wait.
+- Regressions: leaving-app withdrawal, late idle callback, and context changes during assessment; the generation pass uses fresh context.
 
-### 已修正：请求安静被顺带计为内容拒绝
+### Fixed: elapsed gaps and rest did not define an episode boundary
 
-- 攻击：点击“安静两小时”或说安静命令；实际只表达当前接收意愿，却提高同类内容阈值。
-- 证据：`gate.py:188` 将限时安静与内容学习分开；`experience.py` 保留 `quiet` 来源；前端请求包含安静语义；证据报告独立统计 `quiet_request`。
-- 对称缺口：普通全局安静入口没有内容学习，但事件反馈入口原先有。
-- 回归：API 与 learner 测试都确认静默生效、偏移和话题暂停不额外增加；浏览器检查安静按钮提交的事件编号与安静参数。
+- Attack: durations separated by hours are added as continuous work, while a sliding duration or new window creates a new reminder for the same work period.
+- Evidence: `triggers.py` checks interval continuity, overlap and current unfinished activity. Stable policy scopes and persisted episodes do not depend on title or duration; rest and observation gaps end the prior situation.
+- Missing symmetry: new evidence versus genuinely new problem; known continuity versus missing observations.
+- Regressions: one-work-episode-one-message, window change and restart, actual rest, current unfinished work, and long unobserved gaps.
 
-### 已修正：语义判断失效后仍调用第二次生成模型
+### Fixed: inferred timeout could not be superseded safely
 
-- 攻击：判断“是否开口”的模型尚未返回时用户请求安静，旧判断返回肯定；此前会继续花费一次生成调用，最后才拦截投递。
-- 证据：`engine.py` 的 `before_generation` 复查当前门控与上下文版本。
-- 回归：`test_quiet_during_semantic_decision_avoids_the_second_model_call` 检查生成模型没有被调用。
+- Attack: the user accepts after a timeout; either their response is ignored forever or a naive second settlement adds another threshold effect and leaves the inferred pause intact.
+- Evidence: `experience.py` appends observations with revisions. `gate.py` stores per-event effects; a correction only deactivates the superseded revision before applying the new contribution in the same transaction.
+- Missing symmetry: explicit decision versus weak inference, single retry versus a stronger new observation, rollback before versus after revocation.
+- Regressions: correction keeps another event's rejection and pause, rollback restores the original inference, HTTP retry is idempotent, old revisions cannot overwrite the UI, and unrelated replies lose implicit attribution.
 
-### 已修正：旧偏移迁移可能覆盖并发反馈
+### Fixed: recovery could duplicate work or leave stale follow-ups pending forever
 
-- 攻击：旧状态读取后，另一写入者记录反馈；迁移再用旧快照补时间锚点，覆盖新效果。
-- 证据：`gate.py:34` 在迁移读取前获取 `BEGIN IMMEDIATE`，与反馈事务使用同样的串行写入约定。
-- 回归：`test_legacy_migration_does_not_overwrite_concurrent_feedback` 强制在迁移读取期间启动另一反馈写入，检查两者完成后偏移保留。
+- Attack: one worker loses its lease while awaiting a model and later publishes; a process restarts after event registration and repeats the same external message; an old due task is treated as fresh on every patrol.
+- Evidence: claim and final publication use SQLite transactions and lease ownership. A unique candidate-to-event index prevents re-registration. Recovery retains a registered event without replaying uncertain transport. Missed follow-ups expire against original due time.
+- Missing symmetry: original versus replacement worker, before versus after durable publication, fresh versus long-missed schedule.
+- Regressions: competing workers, lease takeover, old worker denied, registered-event recovery, missed follow-up expiry, explicit task cancellation during generation, and atomic storage failure.
 
-### 未实现：迟到明确反馈不能更正超时推断
+### Fixed: recovered queue entry without a receipt broke the listing API
 
-- 攻击：累计可见时间达到阈值后，用户才点击接受；`experience.py:156` 对终态拒绝再次结算。
-- 当前保证：不会重复学习；默认超时不改变内容偏移。
-- 缺口：明确证据仍无法替代弱推断。需要追加观察与可追溯的派生结论，不能单纯允许第二次叠加学习。见 [设计路线](DESIGN.md#43-反馈处理表)。
+- Attack: a recovered event was registered but never acquired a desktop delivery; queue serialization looked up a scoped receipt and raised a 500.
+- Evidence: `candidate_view` preserves the opportunity while omitting unauthorized feedback controls.
+- Regression: real API listing of a recovered uncertain registration succeeds with no feedback identity exposed.
+
+### Fixed: silent inbox entries could take credit for unrelated replies
+
+- Attack: a suggestion is stored without notification; the user says thanks in the proactive conversation for another reason. The stored entry was a pending delivery and could be counted as accepted.
+- Evidence: automatic short-reply attribution now requires a pushed event; explicit event controls still work for inbox feedback.
+- Regression: the actual engine stores an item, receives a short acknowledgement and leaves its feedback and offsets unchanged.
+
+### Residual: structured evidence references do not prove semantic grounding
+
+- Attack: a model names the valid trigger key but invents an intention or presents a weakly related suggestion.
+- Evidence: `OpportunityDecision` validates schema, finite scores, benefit, task and reference keys; `generator.py` instructs grounded proposals. These checks do not prove the natural-language conclusion follows from evidence.
+- Required future evidence: human-labeled false alarms, missed help and task usefulness on real user traces, with model/prompt/version fixed. The current helpfulness cutoff is an uncalibrated ranking heuristic.
 
 ## Test Theater
 
-- 单元测试检查投递／模型调用次数、数据库状态、回滚、并发与重启效果，未以日志中的“成功”作为正确性的证据。
-- 8 条时间线与 12 条组件用例都是合成材料；预期值表示约定，不是参数有效性的统计证据。
-- 浏览器使用实际 React 组件和模拟 API／WebSocket，检查事件归因、错误重试、安静参数、恢复及三种宽度；没有把它称为真实服务端到端测试。
+- Mechanism tests use the actual engine, SQLite, API routes and dispatcher with explicit synthetic sensors and model outputs. Assertions inspect messages sent, model calls, records and rollback, not success log strings.
+- The component, feedback and opportunity JSONL suites are synthetic frozen timelines. A positive due-follow-up case must publish when allowed, so never sending cannot pass all cases.
+- Browser checks run real React against an isolated FastAPI and SQLite backend. The preview does not run collectors or a paid model. Production-build inspection checks three widths, errors and overflow; it does not test native Tauri input, real IM delivery or microphone capture.
 
 ## Attack Lenses and Symmetry
 
-| 检查方向 | 本次证据及剩余边界 |
+| Lens | Evidence and boundary |
 |---|---|
-| A 信任边界 | 错事件、渠道、收件人、未知文本与歧义归因的测试；本机 API 与前端可见性声明仍假设受信任客户端，没有多租户鉴权 |
-| B 时机／副作用 | 生成中、判断中、等待广播锁时开启静默；已有传输不能撤回，微信分段部分成功尚未联调 |
-| C 生命周期 | 持久化失败取消事件；重启恢复；停止引擎取消后台 TTS；完整 episode 和可撤回等待队列尚未实现 |
-| D 依赖语义 | 核对论文／上游代码，纠正双系统与 thought reservoir 的过度归因；没有把简单触发合并称为语义候选检索 |
-| E 声明／执行 | 参数共同验证，默认弱反馈不影响内容偏移；显式调大弱反馈权重会改变语义，设计文档已说明 |
-| F 测试可信度 | 断言实际行为；无真实用户效果、模型质量或外部服务性能结论 |
+| A Trust boundaries | Per-channel/recipient feedback; per-chat follow-up tool context; background and external tool mutations denied; a deterministic current-request filter rejects merely mentioning a plan. Local REST still assumes a trusted single-user desktop. |
+| B Timing and effects | Fresh snapshots, typing and sustained input vetoes; context revision before generation and transport; explicit cancellation in generation; existing transport requests cannot be recalled. |
+| C Lifecycle | Candidate expiry, bounded attempts and hourly budget; leases and process recovery; durable opt-outs with restore; cancellation of a pending task prevents later re-creation. |
+| D Dependency semantics | Borrowed task-proposal and retain/defer ideas are documented; no claim of reproducing ProactiveAgent training, a learned reward model, semantic thought retrieval, ProAct idle search or PRIME memory evolution. |
+| E Capability honesty | Inbox writes never call push/audio paths, even with upgrades enabled; text is default and upgrades are separate settings; soft follow-ups are explicitly different from exact-time cron. |
+| F Testing validity | Positive delivery and negative timing cases; malformed model decisions; unrelated text; durable event/feedback state; UI stale-revision test. Parameter optimality and real model quality remain unverified. |
 
-空／非空反馈、动作前／开始后的检查、创建／失败取消／停止、声明／执行、桌面／微信路径、受信任调用者／模型建议均纳入检查。弱点明确保留在剩余边界中，没有用一条绿色用例支持整个产品已经成熟的结论。
+Empty/non-empty, pre/post-side-effect, create/cancel/expire/recover, declared/enforced, local/external paths and trusted request/model proposal were checked. Explicit unknowns are retained rather than hidden behind one passing case.
 
 ## Residuals Accepted Only if Explicit
 
-- 前台可见性只是代理；短语匹配也不证明用户的通用意图。默认弱信号只降低暂时节奏，有限阈值调整仍需个人数据校准。
-- 作用域主要还是 trigger_type，缺少 episode、候选有效期、完整任务取消与持久话题规则。下一阶段验收情景列在 DESIGN.md。
-- 原生 Tauri／微信／语音麦克风和 Tencent 服务没有端到端联调；前端构建仍提示部分包超过 500 kB。
+- A snapshot, visible receipt or low-idle sample is a proxy. There is no automatic meeting detector or proof of reading, engagement, execution or emotion.
+- Old pre-ledger feedback cannot be safely inverted and is not arbitrarily corrected. New explicit decisions are idempotent; only bounded weak inference/expiry corrections are supported.
+- Episode identity is deterministic by trigger, app or task; it is not arbitrary semantic topic clustering. A long observation gap allows a new work episode because continuity cannot be established.
+- Model selection of a valid evidence key does not establish truth. Source quality, helpfulness and optimal waits require real data.
+- A committed desktop entry may exist when its transport subsequently becomes unavailable or policy changes before broadcast. It is not retried as an external push; exactly-once delivery is not promised.
+- Native Tauri, WeChat, microphone and Tencent remain outside this round's integration checks. Existing production bundles still exceed 500 kB in places.
 
-## Required Before “Fixed” Reply
+## Required Before Final Reply
 
-- [x] 52 项针对主动反馈、API 与报告的单元测试通过。
-- [x] 8 条合成反馈时间线、12 条组件用例通过。
-- [x] TypeScript 与生产构建通过；实际 React 组件在 1440／768／390 宽度下无横向溢出和浏览器错误。
-- [x] 文档区分来源、假设、当前实现、后续目标与未联调范围。
-- [x] 回复只声明本次具体修正，不声明上述剩余边界已解决。
+- [x] 98 targeted backend tests pass on the final source.
+- [x] 12 component, 8 feedback and 10 opportunity cases pass with frozen snapshots.
+- [x] TypeScript and production build pass; real API browser workflow and production inspector evidence are saved. The production inspector reports no findings at 1440/768/390 widths.
+- [x] Documentation separates implemented mechanisms from calibration and integration work.
+- Publication verification is performed after committing and is reported in the final reply; it is not inferred from a local commit alone.

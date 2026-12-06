@@ -1,7 +1,8 @@
-"""Event-scoped, durable feedback: pending -> accept/reject/ignore or neutral expiry.
+"""Durable observations and event-scoped feedback with bounded inference correction.
 
 A delivery is not a read receipt. Only a visible UI acknowledgement (or a clear
-reply to that delivery) starts the ignore timer. Unknown text stays unclassified.
+reply to that delivery) starts the ignore timer. Unknown text stays unclassified;
+later explicit evidence may supersede a weak inference through an effects ledger.
 """
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import math
 import re
 import sqlite3
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from proactive import constants as C
 from proactive.gate import GateKeeper
@@ -69,25 +70,38 @@ class ExperienceLearner:
                 );
                 CREATE INDEX IF NOT EXISTS idx_proactive_pending ON proactive_events(status, seen_at);
                 CREATE INDEX IF NOT EXISTS idx_proactive_delivery ON proactive_deliveries(channel, chat_id, recipient_id);
+                CREATE TABLE IF NOT EXISTS proactive_feedback_observations (
+                    observation_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL, outcome TEXT NOT NULL, source TEXT NOT NULL,
+                    observed_at TEXT NOT NULL, effect TEXT NOT NULL, supersedes_revision INTEGER,
+                    UNIQUE(event_id,revision)
+                );
             """
             for statement in schema.split(';'):
                 if statement.strip():
                     conn.execute(statement)
             columns = {row['name'] for row in conn.execute('PRAGMA table_info(proactive_events)')}
-            for name, declaration in [('attention_at', 'TEXT'), ('attention_seconds', 'REAL NOT NULL DEFAULT 0')]:
+            for name, declaration in [('attention_at', 'TEXT'), ('attention_seconds', 'REAL NOT NULL DEFAULT 0'),
+                                      ('revision', 'INTEGER NOT NULL DEFAULT 0'), ('scope_key', "TEXT NOT NULL DEFAULT ''"),
+                                      ('candidate_id', 'TEXT'), ('delivery_mode', "TEXT NOT NULL DEFAULT 'push'")]:
                 if name not in columns:
                     conn.execute(f'ALTER TABLE proactive_events ADD COLUMN {name} {declaration}')
+            conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_proactive_event_candidate ON proactive_events(candidate_id) WHERE candidate_id IS NOT NULL')
+            delivery_columns = {row['name'] for row in conn.execute('PRAGMA table_info(proactive_deliveries)')}
+            if 'reply_eligible' not in delivery_columns:
+                conn.execute('ALTER TABLE proactive_deliveries ADD COLUMN reply_eligible INTEGER NOT NULL DEFAULT 1')
 
-    def register_proactive_event(self, event_id: str, trigger_type: str, strategy: str, message: str = ""):
+    def register_proactive_event(self, event_id: str, trigger_type: str, strategy: str, message: str = "", *,
+                                 scope_key: str = '', candidate_id: str | None = None, delivery_mode: str = 'push'):
         with self.gate_keeper.transaction() as conn:
-            conn.execute("INSERT INTO proactive_events(event_id,trigger_type,strategy,message,created_at) VALUES(?,?,?,?,?)",
-                         (event_id, trigger_type, strategy, message, self.gate_keeper.now().isoformat()))
+            conn.execute("INSERT INTO proactive_events(event_id,trigger_type,strategy,message,created_at,scope_key,candidate_id,delivery_mode) VALUES(?,?,?,?,?,?,?,?)",
+                         (event_id, trigger_type, strategy, message, self.gate_keeper.now().isoformat(), scope_key, candidate_id, delivery_mode))
 
     def delivered(self, event_id: str, channel: str, chat_id: str, recipient_id: str = "", message_id: int | None = None):
         with self.gate_keeper.transaction() as conn:
             if not conn.execute("SELECT 1 FROM proactive_events WHERE event_id=? AND status='pending'", (event_id,)).fetchone():
                 return
-            conn.execute("INSERT OR IGNORE INTO proactive_deliveries VALUES(?,?,?,?,?)",
+            conn.execute("INSERT OR IGNORE INTO proactive_deliveries(event_id,channel,chat_id,recipient_id,delivered_at) VALUES(?,?,?,?,?)",
                          (event_id, channel, chat_id, recipient_id, self.gate_keeper.now().isoformat()))
             if message_id is not None:
                 conn.execute("UPDATE proactive_events SET message_id=? WHERE event_id=?", (message_id, event_id))
@@ -120,22 +134,39 @@ class ExperienceLearner:
                 self._expire(conn, row)
             return self._view(conn.execute("SELECT * FROM proactive_events WHERE event_id=?", (event_id,)).fetchone())
 
-    def _settle(self, conn, row, feedback, source, quiet_hours=None):
-        effect = self.gate_keeper.learn(row['trigger_type'], feedback, quiet_hours, source=source)
-        conn.execute("UPDATE proactive_events SET status=?,feedback=?,feedback_at=?,feedback_source=?,effect=? WHERE event_id=?",
-                     (feedback, feedback, self.gate_keeper.now().isoformat(), source, json.dumps(effect), row['event_id']))
+    def _settle(self, conn, row, feedback, source, quiet_hours=None, *, corrected=False):
+        revision = row['revision'] + 1
+        if corrected:
+            self.gate_keeper.revoke_effect(row['event_id'], row['revision'])
+        effect = self.gate_keeper.learn(row['trigger_type'], feedback, quiet_hours, source=source,
+                    event_id=row['event_id'], revision=revision, scope_key=row['scope_key'] or row['trigger_type'])
+        supersedes = row['revision'] if corrected and row['revision'] else None
+        conn.execute('INSERT INTO proactive_feedback_observations(event_id,revision,outcome,source,observed_at,effect,supersedes_revision) VALUES(?,?,?,?,?,?,?)',
+                     (row['event_id'], revision, feedback, source, self.gate_keeper.now().isoformat(), json.dumps(effect), supersedes))
+        conn.execute("UPDATE proactive_events SET status=?,feedback=?,feedback_at=?,feedback_source=?,effect=?,revision=? WHERE event_id=?",
+                     (feedback, feedback, self.gate_keeper.now().isoformat(), source, json.dumps(effect), revision, row['event_id']))
         return conn.execute("SELECT * FROM proactive_events WHERE event_id=?", (row['event_id'],)).fetchone()
 
     def _expire(self, conn, row):
         if row['status'] != 'pending':
             return row
         now = self.gate_keeper.now()
-        if row['attention_seconds'] >= C.FEEDBACK_IGNORE_TIMEOUT_SEC:
+        if row['delivery_mode'] == 'push' and row['attention_seconds'] >= C.FEEDBACK_IGNORE_TIMEOUT_SEC:
             return self._settle(conn, row, 'ignore', 'timeout')
         if row['created_at'] <= (now - timedelta(seconds=C.FEEDBACK_UNSEEN_EXPIRY_SEC)).isoformat():
             conn.execute("UPDATE proactive_events SET status='expired',feedback_source='insufficient_attention' WHERE event_id=?", (row['event_id'],))
             return conn.execute("SELECT * FROM proactive_events WHERE event_id=?", (row['event_id'],)).fetchone()
         return row
+
+    def _can_correct(self, row) -> bool:
+        age = (self.gate_keeper.now() - datetime.fromisoformat(row['created_at'])).total_seconds()
+        if age < 0 or age > C.FEEDBACK_CORRECTION_WINDOW_SEC:
+            return False
+        if row['status'] == 'expired' and row['feedback'] is None:
+            return True
+        effect = json.loads(row['effect']) if row['effect'] else {}
+        return (row['status'] == 'ignore' and row['feedback_source'] == 'timeout'
+                and effect.get('ledger_revision') == row['revision'] and row['revision'] > 0)
 
     def process_feedback(self, event_id: str, feedback: str, *, source: str = "explicit",
                          channel: str | None = None, chat_id: str = "", recipient_id: str = "",
@@ -151,11 +182,13 @@ class ExperienceLearner:
             if row is None or (channel is not None and not self._authorized(conn, event_id, channel, chat_id, recipient_id)):
                 raise KeyError("No matching proactive delivery")
             row = self._expire(conn, row)
-            # One terminal decision. Concurrent clicks, timeout races and retries never
-            # apply learning twice, and an old button cannot silently change preferences.
-            if row['status'] != 'pending':
+            corrected = row['status'] != 'pending' and source in {'explicit', 'text', 'quiet'} and self._can_correct(row)
+            # A stronger observation may supersede an inference, never an explicit
+            # decision. Revoke only its ledger contribution, preserving other events.
+            if row['status'] != 'pending' and not corrected:
                 return {**self._view(row), 'applied': False}
-            result = {**self._view(self._settle(conn, row, feedback, source, quiet_hours)), 'applied': True}
+            result = {**self._view(self._settle(conn, row, feedback, source, quiet_hours, corrected=corrected)),
+                      'applied': True, 'corrected': corrected}
         record('proactive_feedback', **result)
         return result
 
@@ -193,16 +226,21 @@ class ExperienceLearner:
         if hours is not None:
             # An explicit quiet request is respected even if the event has expired.
             self.gate_keeper.enter_silent_mode(hours)
+        from proactive.scope import preference_command
+        preference = preference_command(text) if channel in {'local_ws','voice','cli'} else None
+        if preference:
+            self.gate_keeper.set_topic_preference(*preference, source='explicit_text')
         feedback = self.classify_user_response(text)
-        if feedback is None:
-            return None
         self.check_timeouts()
         with self.gate_keeper.transaction() as conn:
             rows = conn.execute("""SELECT e.* FROM proactive_events e JOIN proactive_deliveries d USING(event_id)
-                WHERE e.status='pending' AND d.channel=? AND d.chat_id=? AND d.recipient_id=?
-                ORDER BY e.created_at DESC""", (channel, chat_id, recipient_id)).fetchall()
-            candidates = [row for row in rows if not event_id or row['event_id'] == event_id]
-            if len(candidates) != 1:
+                WHERE d.channel=? AND d.chat_id=? AND d.recipient_id=? AND
+                  ((e.status='pending' AND e.delivery_mode='push' AND d.reply_eligible=1) OR e.event_id=?)
+                ORDER BY e.created_at DESC""", (channel, chat_id, recipient_id, event_id or '')).fetchall()
+            candidates = [row for row in rows if (not event_id or row['event_id'] == event_id)]
+            conn.execute('UPDATE proactive_deliveries SET reply_eligible=0 WHERE channel=? AND chat_id=? AND recipient_id=?',
+                         (channel, chat_id, recipient_id))
+            if feedback is None or len(candidates) != 1:
                 return None  # No cross-session or ambiguous 'latest message' guessing.
             candidate = candidates[0]
             self.seen(candidate['event_id'], channel, chat_id, recipient_id)
@@ -225,15 +263,23 @@ class ExperienceLearner:
             cutoff = (self.gate_keeper.now() - timedelta(seconds=C.FEEDBACK_IGNORE_TIMEOUT_SEC)).isoformat()
             recent_attention = (self.gate_keeper.now() - timedelta(seconds=C.FEEDBACK_ATTENTION_MAX_GAP_SEC)).isoformat()
             return conn.execute("""SELECT 1 FROM proactive_events e JOIN proactive_deliveries d USING(event_id)
-                WHERE e.status='pending' AND (e.attention_at > ? OR e.created_at > ?) LIMIT 1""",
+                WHERE e.status='pending' AND e.delivery_mode='push' AND (e.attention_at > ? OR e.created_at > ?) LIMIT 1""",
                 (recent_attention, cutoff)).fetchone() is not None
 
-    @staticmethod
-    def _view(row) -> dict:
+    def _view(self, row) -> dict:
         return {key: row[key] for key in ('event_id', 'trigger_type', 'strategy', 'created_at', 'seen_at',
                                         'status', 'feedback', 'feedback_at', 'feedback_source')} | {
                     'effect': json.loads(row['effect']) if row['effect'] else None,
-                    'attention_seconds': round(row['attention_seconds'], 3)}
+                    'attention_seconds': round(row['attention_seconds'], 3), 'revision': row['revision'],
+                    'can_feedback': row['status'] == 'pending' or self._can_correct(row),
+                    'delivery_mode': row['delivery_mode']}
+
+    def feedback_history(self, event_id: str) -> list[dict]:
+        self.get_event(event_id)  # Apply the same desktop delivery scope as other endpoints.
+        with closing(sqlite3.connect(self.gate_keeper.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            return [{**dict(row), 'effect': json.loads(row['effect'])} for row in conn.execute(
+                'SELECT * FROM proactive_feedback_observations WHERE event_id=? ORDER BY revision', (event_id,))]
 
     def list_events(self, limit: int = 30) -> list[dict]:
         with closing(sqlite3.connect(self.gate_keeper.db_path)) as conn:

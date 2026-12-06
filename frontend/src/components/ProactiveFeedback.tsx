@@ -6,6 +6,8 @@ export interface ProactiveFeedback {
   event_id: string;
   status: 'pending' | 'accept' | 'reject' | 'ignore' | 'expired' | 'cancelled';
   feedback_source?: string;
+  revision?: number;
+  can_feedback?: boolean;
   effect?: { silent_until?: string | null; topic_paused_until?: string | null } | null;
 }
 
@@ -16,7 +18,9 @@ export function notifyProactiveFeedback(data: ProactiveFeedback) {
 function mergeFeedback(previous: ProactiveFeedback, next: ProactiveFeedback): ProactiveFeedback {
   // A slow heartbeat or GET may finish after a successful click. A terminal
   // event never goes back to pending just because network responses reorder.
-  if (previous.event_id === next.event_id && previous.status !== 'pending' && next.status === 'pending') return previous;
+  if (previous.event_id === next.event_id && (previous.revision ?? 0) > (next.revision ?? 0)) return previous;
+  if (previous.event_id === next.event_id && previous.status !== 'pending' && next.status === 'pending'
+    && (next.revision ?? 0) <= (previous.revision ?? 0)) return previous;
   return next;
 }
 
@@ -77,6 +81,7 @@ export function ProactiveFeedbackControls({ feedback }: { feedback: ProactiveFee
   const [quietRequested, setQuietRequested] = useState(false);
   const submitting = useRef(false);
   const pending = current.status === 'pending';
+  const canRespond = current.can_feedback ?? pending;
   const ref = useVisibleReceipt(feedback.event_id, pending);
 
   useEffect(() => { setCurrent(previous => mergeFeedback(previous, feedback)); }, [feedback]);
@@ -89,7 +94,7 @@ export function ProactiveFeedbackControls({ feedback }: { feedback: ProactiveFee
     return () => window.removeEventListener('navi:proactive-feedback', update);
   }, [feedback.event_id]);
   useEffect(() => {
-    if (!pending) return;
+    if (!canRespond) return;
     const controller = new AbortController();
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -98,7 +103,7 @@ export function ProactiveFeedbackControls({ feedback }: { feedback: ProactiveFee
       }
     }, 30000);
     return () => { clearInterval(timer); controller.abort(); };
-  }, [feedback.event_id, pending]);
+  }, [feedback.event_id, canRespond]);
 
   const submit = async (outcome: 'accept' | 'reject' | 'ignore', quiet = false) => {
     if (submitting.current) return;
@@ -128,13 +133,14 @@ export function ProactiveFeedbackControls({ feedback }: { feedback: ProactiveFee
     : current.status === 'accept' ? '记住了，这类提醒有帮助；先留一点空闲。'
     : current.status === 'reject' ? (current.effect?.silent_until ? '已暂停主动对话，聊天仍可正常使用。' : '好的，同类提醒先停一会儿。')
     : current.status === 'ignore' ? (current.feedback_source === 'timeout'
-      ? '暂未回应，同类提醒先缓一缓。' : '已跳过，同类提醒会晚些再来。')
+      ? '暂未回应，同类提醒先缓一缓。' : '已跳过，这类建议先缓一缓。')
     : current.status === 'expired' ? '这条提醒已过期，没有据此调整你的偏好。'
     : current.status === 'cancelled' ? '这条提醒已取消。' : '';
 
   return <div ref={ref} className="proactive-feedback" aria-label="这次提醒的反馈" aria-busy={busy}>
-    {pending && !quietRequested ? <>
-      <span className="proactive-feedback-label">这次提醒</span>
+    {canRespond && !quietRequested ? <>
+      <span className="proactive-feedback-label">{pending ? '这次提醒' : '还可以补充这次反馈'}</span>
+      {!pending && <span role="status">{description}</span>}
       <div className="proactive-feedback-actions">
         <button disabled={busy} onClick={() => submit('accept')}>有帮助</button>
         <button disabled={busy} onClick={() => submit('reject')}>这次不用</button>
@@ -144,7 +150,7 @@ export function ProactiveFeedbackControls({ feedback }: { feedback: ProactiveFee
       {busy && <span role="status">正在保存…</span>}
     </> : <span role="status">{description}</span>}
     {error && <span className="proactive-feedback-error" role="alert">{error}，可以再点一次。
-      {quietRequested && pending && <button disabled={busy} onClick={() => submit('reject')}>重试记录反馈</button>}
+      {quietRequested && canRespond && <button disabled={busy} onClick={() => submit('reject')}>重试记录反馈</button>}
     </span>}
   </div>;
 }

@@ -7,8 +7,17 @@ import { gsap } from "gsap";
 import { inferEmotion } from "../live2d/constants";
 import { ProactiveFeedbackControls, ProactiveQuietControl, notifyProactiveFeedback } from "../components/ProactiveFeedback";
 import type { ProactiveFeedback } from "../components/ProactiveFeedback";
+import { ProactivePanel } from "../components/ProactivePanel";
 
 const API = "http://localhost:8000";
+let lastTypingReceipt = 0;
+function noteTypingActivity() {
+  const now = Date.now();
+  if (now - lastTypingReceipt < 5000) return;
+  lastTypingReceipt = now;
+  void fetch(`${API}/api/proactive/activity`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ seconds: 20 }) }).catch(() => {});
+}
 
 type MsgRole = "user" | "assistant" | "tool";
 
@@ -631,6 +640,7 @@ export function ChatPage({ sessionId }: { sessionId: string | null }) {
       {/* 微信状态条（仅微信会话显示） */}
       {isWechat && <WeChatStatusBar />}
       {sessionId === '__proactive__' && <ProactiveQuietControl />}
+      {sessionId === '__proactive__' && <ProactivePanel />}
 
       {/* 消息区 */}
       <div className="chat-messages-wrap">
@@ -754,6 +764,7 @@ export function ChatPage({ sessionId }: { sessionId: string | null }) {
               disabled={!connected || !!streamingId || thinking}
               onChange={e => {
                 setInput(e.target.value);
+                noteTypingActivity();
                 e.target.style.height = "auto";
                 const next = Math.min(e.target.scrollHeight, 140);
                 e.target.style.height = next + "px";

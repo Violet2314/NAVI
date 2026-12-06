@@ -27,6 +27,10 @@ FIELDS = {
     'feedback_ignore_pause_sec': 'FEEDBACK_IGNORE_PAUSE_SEC',
     'feedback_ignore_pause_step_sec': 'FEEDBACK_IGNORE_PAUSE_STEP_SEC',
     'feedback_ignore_pause_max_sec': 'FEEDBACK_IGNORE_PAUSE_MAX_SEC',
+    'proactive_tts_enabled': 'PROACTIVE_TTS_ENABLED',
+    'proactive_wechat_enabled': 'PROACTIVE_WECHAT_ENABLED',
+    'max_decisions_per_hour': 'PROACTIVE_MAX_DECISIONS_PER_HOUR',
+    'min_helpfulness': 'OPPORTUNITY_MIN_HELPFULNESS',
 }
 
 
@@ -55,6 +59,10 @@ class ProactiveSettings(BaseModel):
     feedback_ignore_pause_sec: int = Field(ge=60, le=86400, strict=True)
     feedback_ignore_pause_step_sec: int = Field(ge=0, le=86400, strict=True)
     feedback_ignore_pause_max_sec: int = Field(ge=60, le=86400, strict=True)
+    proactive_tts_enabled: bool
+    proactive_wechat_enabled: bool
+    max_decisions_per_hour: int = Field(ge=1, le=60, strict=True)
+    min_helpfulness: float = Field(ge=0, le=1)
 
     @model_validator(mode='after')
     def evidence_and_bounds(self):

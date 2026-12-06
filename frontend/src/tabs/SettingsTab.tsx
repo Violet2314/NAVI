@@ -58,7 +58,7 @@ function ProactiveConfigSection() {
     );
   }
 
-  const update = (key: string, val: number) => {
+  const update = (key: string, val: number | boolean) => {
     setCfg({ ...cfg, [key]: val });
   };
 
@@ -80,7 +80,7 @@ function ProactiveConfigSection() {
     setTestMsg("发送中...");
     try {
       const res = await testProactiveTrigger();
-      setTestMsg(res?.ok ? "测试消息已发送，查看主动对话会话" : `${res?.error || "失败"}`);
+      setTestMsg(res?.ok ? (res.sent ? "测试建议已发送" : "测试建议已进入判断，请查看待处理状态") : `${res?.error || "失败"}`);
     } catch {
       setTestMsg("请求失败");
     }
@@ -207,6 +207,18 @@ function ProactiveConfigSection() {
       </div>
 
       {/* 操作按钮 */}
+      <div style={{ marginBottom: 18 }}>
+        <SectionTitle icon={<MessageSquare size={13} />} label="主动消息的投递方式" />
+        <label style={{ display: 'block', marginBottom: 10, color: 'var(--text)', fontSize: 13 }}>
+          <input type="checkbox" checked={cfg.proactive_tts_enabled === true}
+            onChange={event => update('proactive_tts_enabled', event.target.checked)} /> 主动提醒也播放语音
+        </label>
+        <label style={{ display: 'block', color: 'var(--text)', fontSize: 13 }}>
+          <input type="checkbox" checked={cfg.proactive_wechat_enabled === true}
+            onChange={event => update('proactive_wechat_enabled', event.target.checked)} /> 将主动提醒同步到已连接的微信
+        </label>
+        <p style={{ color: 'var(--text-sub)', fontSize: 12 }}>默认只在桌面以文字出现；待看建议始终不播放语音。</p>
+      </div>
       <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
         <button onClick={handleSave} style={{
           background: "var(--accent, #7c3aed)", color: "#fff", border: "none",

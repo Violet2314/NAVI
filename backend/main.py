@@ -4,6 +4,7 @@ Navi Backend - 主入口
 """
 import uvicorn
 import sys
+import os
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -235,6 +236,14 @@ async def lifespan(app: FastAPI):
         else:
             print("✅ ProactiveEngine: LLM provider 已注入")
 
+        def _proactive_context_snapshot():
+            if not _tracker or os.name != 'nt':
+                return None
+            from collector.idle_detector import get_idle_seconds
+            snapshot = _tracker.get_current_segment() or {}
+            return {**snapshot, 'category_breakdown': dict(snapshot.get('category_breakdown') or {}),
+                    'idle_seconds': get_idle_seconds()}
+
         _proactive_engine = ProactiveEngine(
             db_path=db_path,
             ws_channel=_ws_channel,
@@ -242,6 +251,7 @@ async def lifespan(app: FastAPI):
             llm_provider=_resolved_provider,
             soul_content=_soul_content,
             patrol_interval=120,
+            context_provider=_proactive_context_snapshot,
         )
 
         # 注册 Collector 回调（System 1 实时触发）

@@ -201,6 +201,8 @@ class AgentLoop:
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SpawnTool(manager=self.subagents))
         self.tools.register(SkillManageTool(workspace=self.workspace))
+        from agent.tools.proactive import ProactiveTool
+        self.tools.register(ProactiveTool(lambda: getattr(self, '_proactive_engine_ref', None)))
         if self.layered_memory:
             from agent.tools.memory import MemoryTool
             self.tools.register(MemoryTool(self.layered_memory))
@@ -231,7 +233,7 @@ class AgentLoop:
 
     def _set_tool_context(self, channel: str, chat_id: str, message_id: str | None = None) -> None:
         """Update context for all tools that need routing info."""
-        for name in ("message", "spawn", "cron"):
+        for name in ("message", "spawn", "cron", "proactive"):
             if tool := self.tools.get(name):
                 if hasattr(tool, "set_context"):
                     tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
@@ -748,6 +750,9 @@ class AgentLoop:
         on_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
         """Process a single inbound message and return the response."""
+        if proactive_tool := self.tools.get('proactive'):
+            proactive_tool.set_interactive(msg.channel in {'local_ws', 'voice', 'cli'},
+                                          msg.metadata.get('raw_user_text', msg.content))
         # System messages: parse origin from chat_id ("channel:chat_id")
         if msg.channel == "system":
             channel, chat_id = (msg.chat_id.split(":", 1) if ":" in msg.chat_id
@@ -788,6 +793,7 @@ class AgentLoop:
                     msg.metadata.get("raw_user_text", msg.content),
                     channel=msg.channel, chat_id=msg.chat_id,
                     recipient_id=msg.metadata.get("wechat_user_id", ""),
+                    event_id=msg.metadata.get('reply_to_proactive_event_id'),
                 )
         except Exception:
             pass  # 反馈感知失败不影响主流程

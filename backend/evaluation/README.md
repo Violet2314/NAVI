@@ -57,6 +57,21 @@ python -m evaluation.runner evaluation/cases/components.jsonl --output evaluatio
 python -m evaluation.feedback_report <app.db的实际路径>
 ```
 
-报告以只读方式打开数据库，分别统计创建事件、可见性确认、明确反馈、短语匹配、可见未响应、中性过期与取消。可见不等于已读，未响应不等于拒绝。报告没有全部被过滤的候选，也没有用户独立标注的漏报，所以不能从这些计数推导完整误报率、漏报率或策略的因果收益。
+报告以只读方式打开数据库，分别统计创建事件、可见性确认、明确反馈、短语匹配、可见未响应、中性过期与取消。新版数据库还包含候选与原因计数，旧数据库相应部分为空。可见不等于已读，未响应不等于拒绝；没有用户独立标注的潜在漏报，不能从这些计数推导完整误报率、漏报率或策略的因果收益。
 
 成熟系统、前沿论文、下一阶段情景和真实使用评估方案见 [主动对话设计](../proactive/DESIGN.md)。
+
+## 候选与可撤回跟进
+
+```powershell
+python -m unittest tests.test_proactive_feedback tests.test_proactive_api tests.test_feedback_report tests.test_proactive_opportunities tests.test_proactive_decisions -q
+python -m evaluation.runner evaluation/cases/opportunities.jsonl --output evaluation/results/opportunities.json
+```
+
+新增 10 条时间线运行实际主动引擎与 SQLite，固定活动、时间和模型选择：同一工作 episode 只发一次、输入时等待后继续、休息／离开应用撤回、静默撤回、持久关闭与恢复、只存储不打断、取消跟进不重生、等待后重新判断，以及可用时有帮助的跟进确实发出。最后一种正例用于避免把完全不发误当作好策略。
+
+单元测试还检查租约竞争与旧 worker、已注册事件崩溃恢复、低价值／错误模型协议、当前未结束工作段、观测缺口、连续输入弱代理、效果更正只影响原事件、事务回滚和工具会话隔离。假模型和固定通过条件只检验机制约定。
+
+2026-12-07 验证记录：上述五个 unittest 模块共 98 项通过；三份 JSONL 分别为 12／8／10 条通过。真实 React 与隔离 FastAPI／SQLite 的浏览器流程覆盖持久偏好、创建／取消跟进、迟到反馈更正与旧 revision 防护；三种宽度的生产预览检查无失败。输入和模型仍为合成替身，未覆盖原生 Tauri 与外部服务。
+
+反馈报告现在额外提供候选状态、各阶段原因计数和明确更正次数；保留缺少反馈的事件。它仍不拥有独立的人类漏报标注，不代表因果效果或模型评分已校准。

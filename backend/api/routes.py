@@ -1380,7 +1380,7 @@ def test_proactive_trigger():
         asyncio.run_coroutine_threadsafe(
             _proactive_engine_ref._process_trigger(test_trigger), loop
         )
-        return {"ok": True, "message": "测试触发已发送，请查看主动对话会话"}
+        return {"ok": True, "sent": False, "message": "测试候选已进入判断，仍遵守静默、等待和有效期"}
     return JSONResponse(status_code=500, content={"error": "事件循环未就绪"})
 
 

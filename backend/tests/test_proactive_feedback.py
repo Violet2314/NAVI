@@ -257,13 +257,18 @@ class FeedbackTests(unittest.TestCase):
         self.assertFalse(self.gate.is_silent)
         self.assertAlmostEqual(self.gate.get_stats()['threshold_offsets']['long_work'], -.02)
 
-    def test_terminal_timeout_cannot_be_applied_twice(self):
+    def test_explicit_feedback_corrects_timeout_exactly_once(self):
         self.event(seen=True)
         self.expose(seconds=300)
         result = self.learner.process_feedback('event', 'accept')
-        self.assertFalse(result['applied'])
-        self.assertEqual(result['feedback'], 'ignore')
-        self.assertEqual(self.gate.get_stats()['threshold_offsets'], {})
+        self.assertTrue(result['applied'])
+        self.assertTrue(result['corrected'])
+        self.assertEqual(result['feedback'], 'accept')
+        self.assertAlmostEqual(self.gate.get_stats()['threshold_offsets']['long_work'], -.02)
+        self.assertFalse(self.learner.process_feedback('event', 'accept')['applied'])
+        history = self.learner.feedback_history('event')
+        self.assertEqual([entry['source'] for entry in history], ['timeout', 'explicit'])
+        self.assertEqual(history[1]['supersedes_revision'], history[0]['revision'])
 
     def test_quiet_does_not_shorten_existing_quiet(self):
         self.gate.enter_silent_mode(4)
@@ -360,18 +365,30 @@ class FeedbackTests(unittest.TestCase):
 
 
 class EngineTests(unittest.IsolatedAsyncioTestCase):
+    def ready(self, engine):
+        from proactive.decisions import OpportunityDecision
+        clock = Clock()
+        engine.gate.now = clock
+        engine.gate.quiet_hours = (0, 0)
+        engine.context_provider = lambda: {'process_name':'Code.exe','app_category':'work','idle_seconds':0}
+        engine._refresh_context()
+        clock.advance(C.CONTEXT_STABLE_SEC)
+        engine.generator.assess = AsyncMock(return_value=OpportunityDecision(action='notify', reason='useful',
+            helpfulness=.8, suggested_task='休息一下', user_benefit='结束持续工作', evidence_ids=['trigger']))
+
     async def test_quiet_during_semantic_decision_avoids_the_second_model_call(self):
         from proactive.engine import ProactiveEngine
         with tempfile.TemporaryDirectory() as directory:
             engine = ProactiveEngine(str(Path(directory) / 'app.db'))
-            engine.gate.quiet_hours = (0, 0)
+            self.ready(engine)
             engine._gather_context_from_db = lambda: {}
             async def decision(*args):
                 engine.set_quiet(2)
-                return True, 'stale approval'
-            engine.generator.should_initiate = decision
+                from proactive.decisions import OpportunityDecision
+                return OpportunityDecision(action='abstain', reason='stale approval')
+            engine.generator.assess = decision
             engine.generator.generate = AsyncMock()
-            await engine._process_trigger(Trigger('long_work', 1))
+            await engine._process_trigger(Trigger('long_work', 1, timestamp=engine.gate.now()))
             engine.generator.generate.assert_not_called()
 
     async def test_quiet_while_waiting_for_broadcast_lock_prevents_starting_transport(self):
@@ -404,13 +421,12 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         from proactive.engine import ProactiveEngine
         with tempfile.TemporaryDirectory() as directory:
             engine = ProactiveEngine(str(Path(directory) / 'app.db'))
-            engine.gate.quiet_hours = (0, 0)
+            self.ready(engine)
             engine._gather_context_from_db = lambda: {}
-            engine.generator.should_initiate = AsyncMock(return_value=(True, 'useful'))
             engine.generator._call_llm = AsyncMock(side_effect=RuntimeError('model offline'))
             engine.generator._build_system_prompt = lambda *args: 'test'
             engine.dispatcher.dispatch = AsyncMock()
-            await engine._process_trigger(Trigger('long_work', 1))
+            await engine._process_trigger(Trigger('long_work', 1, timestamp=engine.gate.now()))
             engine.dispatcher.dispatch.assert_not_called()
             self.assertEqual(engine.gate.get_stats()['today_count'], 0)
             self.assertEqual(engine.experience.get_pending_count(), 0)
@@ -419,27 +435,25 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         from proactive.engine import ProactiveEngine
         with tempfile.TemporaryDirectory() as directory:
             engine = ProactiveEngine(str(Path(directory) / 'app.db'))
-            engine.gate.quiet_hours = (0, 0)
+            self.ready(engine)
             engine._gather_context_from_db = lambda: {}
-            engine.generator.should_initiate = AsyncMock(return_value=(True, 'useful'))
             async def generate(**kwargs):
                 engine.set_quiet(2)
                 return '该休息一下了', None
             engine.generator.generate = generate
             engine.dispatcher.dispatch = AsyncMock()
-            await engine._process_trigger(Trigger('long_work', 1))
+            await engine._process_trigger(Trigger('long_work', 1, timestamp=engine.gate.now()))
             engine.dispatcher.dispatch.assert_not_called()
 
     async def test_unanswered_delivery_blocks_another_model_call(self):
         from proactive.engine import ProactiveEngine
         with tempfile.TemporaryDirectory() as directory:
             engine = ProactiveEngine(str(Path(directory) / 'app.db'))
-            engine.gate.quiet_hours = (0, 0)
+            self.ready(engine)
             engine.experience.register_proactive_event('first', 'long_work', 'care')
             engine.experience.delivered('first', 'local_ws', '__proactive__')
-            engine.generator.should_initiate = AsyncMock(return_value=(True, 'useful'))
-            await engine._process_trigger(Trigger('idle', 1))
-            engine.generator.should_initiate.assert_not_called()
+            await engine._process_trigger(Trigger('idle', 1, timestamp=engine.gate.now()))
+            engine.generator.assess.assert_not_called()
 
     async def test_dispatch_registers_event_before_a_fast_ui_receipt(self):
         from proactive.dispatcher import Dispatcher
@@ -488,7 +502,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(OSError):
                     await dispatcher.dispatch('休息一下？', Trigger('long_work', 1), 'care')
                 broadcaster.broadcast.assert_not_called()
-                self.assertEqual(learner.list_events()[0]['status'], 'cancelled')
+                self.assertEqual(learner.list_events(), [])  # Registration and persistence roll back together.
 
 
 if __name__ == '__main__':

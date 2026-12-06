@@ -114,4 +114,16 @@ tracing:
 
 反馈接口：`GET /api/proactive/events`、`GET /api/proactive/events/{id}`、`POST /api/proactive/events/{id}/seen`、`POST /api/proactive/events/{id}/feedback`；静默使用 `POST /api/proactive/quiet`（`duration_minutes`）与 `DELETE /api/proactive/quiet`。配置通过原有 `/api/proactive/config` 部分更新，启动与运行时共用验证。API 是本机单用户服务的一部分，事件作用域检查不是多租户鉴权。
 
-当前同类暂停仍以 trigger_type 为粒度，没有完整 episode、持久等待队列、持续话题偏好或迟到反馈更正。一次结算保证幂等，也意味着超时后的明确反馈不能改判；设计文档将其列为下一阶段。语音麦克风界面与 Tencent 服务仍未联调，当前测试没有覆盖这些外部链路。
+候选层 `opportunities.py` 持久化 episode、等待时间、原始证据时间、有效期、尝试次数、租约、模型决策及投递状态。同一个未解除的问题只创建一个候选；应用提醒按应用区分，连续工作不因标题、窗口或分钟数改变而产生新提醒。实际输入空闲、持续非工作、观测缺口、应用离开及明确任务取消可解除相关问题。处理不是任意主题的语义聚类。
+
+`OpportunityDecision` 输出 `notify / defer / store / abstain`，要求候选任务、用户收益和输入证据键；严格验证结构与证据引用。候选重试重新收集当前上下文，不保存到点必发的旧文案。当前进程缺失、快照过旧、正在输入或持续操作工作软件时先等待；工作软件输入活动仅为弱代理，尚无自动会议检测。实际生成每次限时，受每小时判断预算与单候选尝试上限约束。
+
+`store` 发布到独立待看列表，不写聊天、不启动传输与音频、不计主动打断；该类消息没有可见超时负反馈。默认主动推送只有桌面文字；配置 `proactive_tts_enabled` 和 `proactive_wechat_enabled` 分别选择升级媒介。候选、桌面历史、事件、计数和状态在同一 SQLite 事务提交；worker 租约防止重复准备，已注册事件不会在崩溃后重新发一遍不确定的外部通知。传输已经开始的消息仍不能撤回。
+
+反馈改用追加观察 `proactive_feedback_observations` 与逐事件效果 `proactive_learning_effects`。创建后 7 天内允许明确反馈更正超时推断或中性过期：只失活被替代贡献，新结论和效果原子提交，其他事件贡献保留。前端使用 revision 防乱序。旧版没有账本的结算效果不逆算；明确决定和取消状态不任意改判。无关的一轮对话会移除短回复的自动归因资格。
+
+持久偏好通过 `GET /api/proactive/preferences`、`PUT /api/proactive/preferences/{topic}` 管理，不随临时偏移恢复而失效。输入活动由 `POST /api/proactive/activity` 提供限时否决。`GET /api/proactive/inbox`、`GET /api/proactive/opportunities`、`DELETE /api/proactive/opportunities/{id}` 支持查询与撤回，`GET /api/proactive/decisions` 提供原因记录。
+
+软跟进通过 `GET/POST /api/proactive/followups` 与 `DELETE /api/proactive/followups/{id}` 管理。Agent 的 `proactive` 工具同样支持跟进和偏好，使用 ContextVar 隔离会话；后台及外部渠道不能通过该工具修改。它只承接明确请求，准点提醒继续用 cron，建议本身不授权执行工具。
+
+语音麦克风界面与 Tencent 服务仍未联调；本轮浏览器连接隔离的真实 API／SQLite、合成活动与假模型，没有替代原生桌面及外部渠道验证。

@@ -11,8 +11,8 @@ thought_buffer.py — 想法缓冲区：合并窗口，防连续轰炸
 工作方式：
 1. System 1/2 检测到触发 → add() 放入缓冲区
 2. 合并窗口（默认 60s）内的触发被累积
-3. 窗口到期后 flush() → 取紧急度最高的，合并上下文
-4. 只输出一个最终的 merged trigger 送到后续流程
+3. 引擎使用 drain() 按稳定作用域选取候选，交给持久机会队列
+4. flush() 保留兼容旧的单主触发合并行为，运行时不再丢掉不同作用域的机会
 """
 import logging
 import json
@@ -110,6 +110,17 @@ class ThoughtBuffer:
     def force_flush(self) -> Optional[Trigger]:
         """强制立刻 flush，不等合并窗口（用于高紧急度场景）"""
         return self.flush()
+
+    def drain(self) -> list[Trigger]:
+        """Keep distinct opportunity scopes; a weaker but different need is not lost."""
+        from proactive.scope import policy_scope
+        selected = {}
+        for trigger in self._pending:
+            key = policy_scope(trigger)
+            if key not in selected or trigger.urgency > selected[key].urgency:
+                selected[key] = trigger
+        self.clear()
+        return sorted(selected.values(), key=lambda item: item.urgency, reverse=True)
 
     def clear(self) -> None:
         """丢弃所有缓冲（引擎关闭时调用）"""

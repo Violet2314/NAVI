@@ -122,6 +122,57 @@ class ProactiveApiTests(unittest.TestCase):
         self.assertIsNone(result['seen_at'])
         self.assertEqual(result['attention_seconds'], 0)
 
+    def test_durable_preferences_and_input_activity_have_strict_bodies(self):
+        response = self.client.put('/api/proactive/preferences/long_work', json={'enabled':False})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.engine.gate.topic_enabled('long_work'))
+        self.assertEqual(self.client.put('/api/proactive/preferences/unknown', json={'enabled':False}).status_code,422)
+        self.assertEqual(self.client.put('/api/proactive/preferences/long_work', json={'enabled':'false'}).status_code,422)
+        self.assertEqual(self.client.post('/api/proactive/activity', json={'seconds':True}).status_code,422)
+        self.assertEqual(self.client.post('/api/proactive/activity', json={'seconds':20}).status_code,204)
+        self.assertEqual(self.engine.opportunities.availability()[1],'user_typing')
+
+    def test_followup_creation_listing_and_cancel_are_real_endpoints(self):
+        response = self.client.post('/api/proactive/followups',json={'title':'面试准备','due_at':'2026-12-06T13:00:00'})
+        self.assertEqual(response.status_code,201)
+        task = response.json()
+        self.assertEqual(self.client.get('/api/proactive/followups').json()[0]['task_id'],task['task_id'])
+        self.assertEqual(self.client.delete('/api/proactive/followups/'+task['task_id']).json()['status'],'cancelled')
+        self.assertEqual(self.client.post('/api/proactive/followups',json={'title':'old','due_at':'2020-01-01T00:00:00'}).status_code,422)
+
+    def test_feedback_revision_and_append_only_history_survive_http_retry(self):
+        self.engine.experience.seen('event','local_ws','__proactive__')
+        for _ in range(10):
+            self.engine.gate.now.advance(30)
+            self.engine.experience.seen('event','local_ws','__proactive__')
+        old = self.client.get('/api/proactive/events/event').json()
+        self.assertTrue(old['can_feedback'])
+        response = self.client.post('/api/proactive/events/event/feedback',json={'feedback':'accept'})
+        self.assertTrue(response.json()['corrected'])
+        self.assertGreater(response.json()['revision'],old['revision'])
+        self.assertFalse(self.client.post('/api/proactive/events/event/feedback',json={'feedback':'accept'}).json()['applied'])
+        self.assertEqual(len(self.client.get('/api/proactive/events/event/history').json()),2)
+
+    def test_opportunity_endpoint_omits_full_context_and_owner_fields(self):
+        from proactive.triggers import Trigger
+        item = self.engine.opportunities.offer(Trigger('long_work',.8,{'private_note':'secret'},self.engine.gate.now()))
+        row = self.client.get('/api/proactive/opportunities?status=queued').json()[0]
+        self.assertEqual(row['candidate_id'],item)
+        self.assertNotIn('trigger',row)
+        self.assertNotIn('owner',row)
+        self.assertEqual(self.client.delete('/api/proactive/opportunities/'+item).json()['status'],'cancelled')
+
+    def test_recovered_registration_without_receipt_does_not_break_queue_listing(self):
+        from proactive.triggers import Trigger
+        item = self.engine.opportunities.offer(Trigger('long_work',.8,{},self.engine.gate.now()))
+        self.engine.opportunities.claim('crashed',item)
+        self.engine.experience.register_proactive_event('uncertain','long_work','care',candidate_id=item)
+        self.engine.gate.now.advance(C.OPPORTUNITY_LEASE_SEC+1)
+        self.engine.opportunities.claim('new',item)
+        response = self.client.get('/api/proactive/opportunities')
+        self.assertEqual(response.status_code,200)
+        self.assertIsNone(response.json()[0]['feedback'])
+
 
 if __name__ == '__main__':
     unittest.main()
