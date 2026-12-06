@@ -782,8 +782,13 @@ class AgentLoop:
         try:
             from proactive.engine import ProactiveEngine
             _proactive = getattr(self, "_proactive_engine_ref", None)
-            if _proactive is not None and isinstance(_proactive, ProactiveEngine):
-                _proactive.on_user_message(msg.content)
+            if (msg.channel in {"local_ws", "wechat", "voice", "cli"}
+                    and _proactive is not None and isinstance(_proactive, ProactiveEngine)):
+                _proactive.on_user_message(
+                    msg.metadata.get("raw_user_text", msg.content),
+                    channel=msg.channel, chat_id=msg.chat_id,
+                    recipient_id=msg.metadata.get("wechat_user_id", ""),
+                )
         except Exception:
             pass  # 反馈感知失败不影响主流程
 

@@ -1202,93 +1202,31 @@ def save_llm_config(body: Dict[str, Any]):
 
 @router.get("/api/proactive/config")
 def get_proactive_config():
-    """获取主动对话引擎当前参数"""
-    from proactive import constants as C
-
-    return {
-        # 引擎运行参数
-        "patrol_interval_sec": C.PATROL_INTERVAL_SEC,
-        # 触发阈值 & 紧急度
-        "long_work_threshold_min": C.LONG_WORK_THRESHOLD_MIN,
-        "slacking_threshold_min": C.SLACKING_THRESHOLD_MIN,
-        "idle_threshold_min": C.IDLE_THRESHOLD_MIN,
-        "periodic_chat_threshold_hours": C.PERIODIC_CHAT_THRESHOLD_HOURS,
-        # 门控参数
-        "gate_min_interval_min": C.GATE_MIN_INTERVAL_MIN,
-        "gate_max_daily_proactive": C.GATE_MAX_DAILY_PROACTIVE,
-        "gate_quiet_hours_start": C.GATE_QUIET_HOURS_START,
-        "gate_quiet_hours_end": C.GATE_QUIET_HOURS_END,
-        "gate_base_threshold": C.GATE_BASE_THRESHOLD,
-        # 经验学习
-        "feedback_ignore_timeout_sec": C.FEEDBACK_IGNORE_TIMEOUT_SEC,
-        "silent_mode_default_hours": C.SILENT_MODE_DEFAULT_HOURS,
-    }
+    from proactive.settings import current_settings
+    return current_settings()
 
 
 @router.post("/api/proactive/config")
-def save_proactive_config(body: Dict[str, Any]):
-    """
-    修改主动对话引擎参数（运行时即时生效）。
-    只需传入要修改的字段，未传的保持不变。
-    """
-    from proactive import constants as C
-
-    updated = []
-
-    FIELDS = {
-        "patrol_interval_sec":           ("PATROL_INTERVAL_SEC", int),
-        "long_work_threshold_min":       ("LONG_WORK_THRESHOLD_MIN", int),
-        "slacking_threshold_min":        ("SLACKING_THRESHOLD_MIN", int),
-        "idle_threshold_min":            ("IDLE_THRESHOLD_MIN", int),
-        "periodic_chat_threshold_hours": ("PERIODIC_CHAT_THRESHOLD_HOURS", int),
-        "gate_min_interval_min":         ("GATE_MIN_INTERVAL_MIN", int),
-        "gate_max_daily_proactive":      ("GATE_MAX_DAILY_PROACTIVE", int),
-        "gate_quiet_hours_start":        ("GATE_QUIET_HOURS_START", int),
-        "gate_quiet_hours_end":          ("GATE_QUIET_HOURS_END", int),
-        "gate_base_threshold":           ("GATE_BASE_THRESHOLD", float),
-        "feedback_ignore_timeout_sec":   ("FEEDBACK_IGNORE_TIMEOUT_SEC", int),
-        "silent_mode_default_hours":     ("SILENT_MODE_DEFAULT_HOURS", float),
-    }
-
-    for key, (const_name, cast) in FIELDS.items():
-        if key in body:
-            val = cast(body[key])
-            setattr(C, const_name, val)
-            updated.append(key)
-
-    # 同步更新 GateKeeper 的运行时实例参数
-    if _proactive_engine_ref:
-        gate = _proactive_engine_ref.gate
-        if "gate_min_interval_min" in body:
-            gate.min_interval_minutes = int(body["gate_min_interval_min"])
-        if "gate_max_daily_proactive" in body:
-            gate.max_daily_proactive = int(body["gate_max_daily_proactive"])
-        if "gate_quiet_hours_start" in body or "gate_quiet_hours_end" in body:
-            gate.quiet_hours = (C.GATE_QUIET_HOURS_START, C.GATE_QUIET_HOURS_END)
-        if "gate_base_threshold" in body:
-            gate.base_threshold = float(body["gate_base_threshold"])
-        if "patrol_interval_sec" in body:
-            _proactive_engine_ref.patrol_interval = int(body["patrol_interval_sec"])
-
-    # 持久化到 config.yaml
+async def save_proactive_config(body: Dict[str, Any]):
+    from fastapi import HTTPException
+    from pydantic import ValidationError
+    from proactive.settings import apply_settings, validated_settings
+    try:
+        values = validated_settings(body)
+    except ValidationError as exc:
+        raise HTTPException(422, str(exc)) from exc
     config_path = NAVI_HOME / "config.yaml"
-    raw = {}
-    if config_path.exists():
-        with open(config_path, "r", encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
-    raw["proactive"] = {k: body[k] for k in body if k in FIELDS}
-    # 合并已有的 proactive 配置
-    existing_p = raw.get("proactive", {})
-    for k in body:
-        if k in FIELDS:
-            existing_p[k] = FIELDS[k][1](body[k])
-    raw["proactive"] = existing_p
-
-    with open(config_path, "w", encoding="utf-8") as f:
-        yaml.dump(raw, f, allow_unicode=True, default_flow_style=False)
+    raw = (yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}) if config_path.exists() else {}
+    raw["proactive"] = {**raw.get("proactive", {}), **values}
+    temporary = config_path.with_suffix('.proactive.tmp')
+    try:
+        temporary.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding='utf-8')
+        temporary.replace(config_path)
+    except OSError as exc:
+        raise HTTPException(500, 'Configuration could not be saved') from exc
+    apply_settings(values, _proactive_engine_ref)
     get_config.cache_clear()
-
-    return {"ok": True, "updated": updated}
+    return {"ok": True, "updated": list(body)}
 
 
 @router.get("/api/proactive/status")

@@ -1073,8 +1073,8 @@ textarea {
   white-space: pre-wrap;
 }
 .chat-msg-ts {
-  font-size: 10px;
-  color: var(--text-muted);
+  font-size: 11px;
+  color: var(--text-sub);
   margin-top: 3px;
 }
 

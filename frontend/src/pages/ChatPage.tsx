@@ -5,6 +5,8 @@ import { motion } from "framer-motion";
 import { ArrowUpOutlined, ToolOutlined, MessageOutlined, PlusOutlined, PaperClipOutlined, FileImageOutlined, WechatOutlined, WifiOutlined, DisconnectOutlined } from "@ant-design/icons";
 import { gsap } from "gsap";
 import { inferEmotion } from "../live2d/constants";
+import { ProactiveFeedbackControls, ProactiveQuietControl, notifyProactiveFeedback } from "../components/ProactiveFeedback";
+import type { ProactiveFeedback } from "../components/ProactiveFeedback";
 
 const API = "http://localhost:8000";
 
@@ -16,6 +18,7 @@ interface ChatMsg {
   content: string;
   ts: string;
   images?: string[];   // base64 data URLs 或远程 URL
+  proactiveFeedback?: ProactiveFeedback;
 }
 
 function nowTime() {
@@ -234,6 +237,15 @@ export function ChatPage({ sessionId }: { sessionId: string | null }) {
     ws.onmessage = (e) => {
       const data = JSON.parse(e.data);
       const ts = nowTime();
+      if (data.type === "proactive.feedback") {
+        notifyProactiveFeedback(data);
+        window.dispatchEvent(new Event('navi:quiet-changed'));
+        return;
+      }
+      if (data.type === "proactive.quiet") {
+        window.dispatchEvent(new Event('navi:quiet-changed'));
+        return;
+      }
       if (data.type === "wechat_message") {
         // 微信侧有新消息（用户发来 / Bot 回复 / 主动对话），
         // 当前在 __wechat__ 会话时重新从 DB 拉取以保证一致性。
@@ -316,7 +328,9 @@ export function ChatPage({ sessionId }: { sessionId: string | null }) {
         const rawParts = (data.content || "")
           .split("[SPLIT]").map((s: string) => s.trim()).filter(Boolean);
         const firstPart = rawParts[0] ?? data.content ?? "";
-        setMsgs(m => [...m, { id: msgId(), role: "assistant", content: firstPart, ts }]);
+        setMsgs(m => [...m, { id: msgId(), role: "assistant", content: firstPart, ts,
+          ...(data.proactive_feedback ? { proactiveFeedback: data.proactive_feedback } : {}),
+        }]);
         rawParts.slice(1).forEach((part: string, i: number) => {
           setTimeout(() => {
             setMsgs(m => [...m, { id: msgId(), role: "assistant", content: part, ts: nowTime() }]);
@@ -402,7 +416,7 @@ export function ChatPage({ sessionId }: { sessionId: string | null }) {
     const isWechatSid = sessionId === WECHAT_SESSION_ID;
     fetch(`${API}/api/chat/sessions/${sessionId}/messages?limit=100`)
       .then(r => r.json())
-      .then((data: {role: string; content: string; created_at: string; images?: string[]}[]) => {
+      .then((data: {role: string; content: string; created_at: string; images?: string[]; proactive_feedback?: ProactiveFeedback}[]) => {
         const expanded: ChatMsg[] = [];
         data.forEach(m => {
           const ts = new Date(m.created_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
@@ -419,6 +433,7 @@ export function ChatPage({ sessionId }: { sessionId: string | null }) {
                 id: isWechatSid ? `${m.created_at}#${i}` : msgId(),
                 role: "assistant", content: part, ts,
                 ...(i === parts.length - 1 && images ? { images } : {}),
+                ...(i === 0 && m.proactive_feedback ? { proactiveFeedback: m.proactive_feedback } : {}),
               });
             });
           } else {
@@ -428,6 +443,7 @@ export function ChatPage({ sessionId }: { sessionId: string | null }) {
               content: m.content,
               ts,
               ...(images ? { images } : {}),
+              ...(m.proactive_feedback ? { proactiveFeedback: m.proactive_feedback } : {}),
             });
           }
         });
@@ -614,6 +630,7 @@ export function ChatPage({ sessionId }: { sessionId: string | null }) {
     <div className="chat-main" style={{ height: "100%", display: "flex", flexDirection: "column" }}>
       {/* 微信状态条（仅微信会话显示） */}
       {isWechat && <WeChatStatusBar />}
+      {sessionId === '__proactive__' && <ProactiveQuietControl />}
 
       {/* 消息区 */}
       <div className="chat-messages-wrap">
@@ -669,6 +686,7 @@ export function ChatPage({ sessionId }: { sessionId: string | null }) {
                 <motion.div key={m.id} className="chat-msg-navi"
                   initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.18 }}>
                   <NaviBubble content={m.content} images={m.images} />
+                  {m.proactiveFeedback && <ProactiveFeedbackControls feedback={m.proactiveFeedback} />}
                   {streamingId === m.id ? <StreamCursor /> : <div className="chat-msg-ts">{m.ts}</div>}
                 </motion.div>
               );

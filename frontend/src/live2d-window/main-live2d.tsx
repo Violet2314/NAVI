@@ -4,6 +4,8 @@ import { Live2DScene } from './Live2DScene'
 import type { EmotionType } from '../live2d/constants'
 import { inferEmotion } from '../live2d/constants'
 import { createLipSyncEngine, type LipSyncEngine } from '../live2d/lip-sync'
+import { ProactiveFeedbackControls, notifyProactiveFeedback } from '../components/ProactiveFeedback'
+import type { ProactiveFeedback } from '../components/ProactiveFeedback'
 
 const MODEL_STORAGE_KEY = 'navi:live2d:selected-model-src'
 const CONFIG_STORAGE_KEY = 'navi:live2d:config'
@@ -33,6 +35,7 @@ function CompanionApp() {
   )
   const [config, setConfig] = useState<CompanionConfig>(loadConfig)
   const [bubble, setBubble] = useState<string | null>(null)
+  const [feedback, setFeedback] = useState<ProactiveFeedback | null>(null)
   const [mouthOpen, setMouthOpen] = useState(0)
   const bubbleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -45,10 +48,11 @@ function CompanionApp() {
   const handleEmotionHandled = useCallback(() => setPendingEmotion(null), [])
 
   // 显示文字气泡（自动消失）
-  const showBubble = useCallback((text: string, durationMs = 5000) => {
+  const showBubble = useCallback((text: string, durationMs = 5000, proactive: ProactiveFeedback | null = null) => {
     setBubble(text)
+    setFeedback(proactive)
     if (bubbleTimerRef.current) clearTimeout(bubbleTimerRef.current)
-    bubbleTimerRef.current = setTimeout(() => setBubble(null), durationMs)
+    bubbleTimerRef.current = setTimeout(() => { setBubble(null); setFeedback(null) }, durationMs)
   }, [])
 
   // ── 初始化 AudioContext + LipSync Engine ──────────────────────────────
@@ -273,6 +277,9 @@ function CompanionApp() {
         showBubble(data.message || data.content || '', data.duration || 5000)
       }
       // ── TTS 音频（来自后端 WebSocket 直推）──────────────────────────
+      else if (type === 'proactive.feedback') {
+        notifyProactiveFeedback(data)
+      }
       else if (type === 'tts_audio' && data.audio) {
         console.log('[Live2D WS] 🔊 收到 TTS 音频 (WebSocket), format=%s', data.format)
         playTTSAudio(data.audio, data.format || 'mp3')
@@ -298,7 +305,8 @@ function CompanionApp() {
           .filter(Boolean)
         bubbleParts.forEach((part: string, idx: number) => {
           const display = part.length > 80 ? part.slice(0, 80) + '…' : part
-          setTimeout(() => showBubble(display, 4000), idx * 2500)
+          setTimeout(() => showBubble(display, data.proactive_feedback ? 20000 : 4000,
+            data.proactive_feedback ?? null), idx * 2500)
         })
       }
       else {
@@ -334,13 +342,14 @@ function CompanionApp() {
           padding: '10px 18px', maxWidth: '85%', minWidth: 60,
           boxShadow: '0 6px 24px rgba(0,0,0,0.18), 0 2px 8px rgba(6,182,212,0.12)',
           fontSize: 13, color: '#0f3b47', fontWeight: 500, lineHeight: 1.7,
-          textAlign: 'center', pointerEvents: 'none',
+          textAlign: 'center', pointerEvents: feedback ? 'auto' : 'none',
           animation: 'bubbleFadeIn 0.35s ease-out',
           backdropFilter: 'blur(12px)',
           border: '1.5px solid rgba(6,182,212,0.25)',
           zIndex: 999,
         }}>
           {bubble}
+          {feedback && <ProactiveFeedbackControls feedback={feedback} />}
           {/* 小三角箭头指向下方模型 */}
           <div style={{
             position: 'absolute', bottom: -8, left: '50%', transform: 'translateX(-50%)',

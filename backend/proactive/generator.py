@@ -97,8 +97,9 @@ class ProactiveMessageGenerator:
 
         except Exception as e:
             logger.error(f"LLM generation failed: {e}")
-            # 降级：返回一个安全的默认消息
-            return self._fallback_message(strategy, trigger), None
+            record("proactive_generation_failed", error_type=type(e).__name__)
+            # Failed background work does not earn permission to interrupt.
+            return "", None
 
     def _build_system_prompt(self, soul: str, strategy_instruction: str) -> str:
         """构造系统提示，注入 InsightsEngine 的用户行为洞察（Phase 2）。"""
@@ -139,6 +140,9 @@ class ProactiveMessageGenerator:
 
         # 添加触发上下文
         trigger_ctx = trigger.context or {}
+        feedback = context.get('recent_feedback', [])
+        if feedback:
+            parts.append('近期主动消息反馈（仅作参考；不要重复已经接受过的建议）：' + json.dumps(feedback, ensure_ascii=False))
         if trigger.type == "long_work":
             parts.append(f"用户已经连续工作了 {trigger_ctx.get('work_minutes', '?')} 分钟")
         elif trigger.type == "slacking":
@@ -184,17 +188,6 @@ class ProactiveMessageGenerator:
         """从 LLM 输出中提取情绪标签并清理（兼容 `[EMOTION: xxx]` 带空格的变体）"""
         from utils.helpers import parse_emotion_tag
         return parse_emotion_tag(text)
-
-    def _fallback_message(self, strategy: str, trigger: Trigger) -> str:
-        """LLM 调用失败时的降级消息"""
-        fallbacks = {
-            "remind": "该休息一下了~",
-            "care": "还好吗？",
-            "tease": "又在摸鱼？",
-            "greet": "嗨~",
-            "chat": "在干嘛呢？",
-        }
-        return fallbacks.get(strategy, "嗨~")
 
     async def _call_llm(self, messages: list[dict[str, str]]) -> str:
         record("model_request", purpose="proactive", messages=messages)

@@ -36,3 +36,27 @@ uv run python -m evaluation.runner evaluation/cases/personal.jsonl --output eval
 规则支持 `equals`、`contains`、`not_contains`、`matches`、`tool_called` 和 `tool_not_called`，`path` 用点号访问观测字段及列表下标。输出包含每条规则的实际值、期望值与结果，失败退出码为 1。
 
 开放文本增加 `{"kind":"llm_judge","rubric":"..."}`，再传 `--judge module:function`。judge 接收 `(rubric, fixed_input, observation)`，返回 `{"passed":true,"reason":"..."}`；没有显式 judge 时该项判失败。judge 的模型、提示词、版本与温度应由提供它的适配器固定。仓库不内置一个默认宽松评分模型。
+
+## 主动反馈的机制回归
+
+在已安装后端依赖的 Python 环境中执行：
+
+```powershell
+python -m unittest tests.test_proactive_feedback tests.test_proactive_api tests.test_feedback_report -q
+python -m evaluation.runner evaluation/cases/feedback.jsonl --output evaluation/results/feedback.json
+python -m evaluation.runner evaluation/cases/components.jsonl --output evaluation/results/current.json
+```
+
+`feedback.jsonl` 的 8 条合成时间线固定时间与事件序列，覆盖未看到中性过期、离开期间不累计注意、可见未回应只影响节奏、无关回复、接受后留空间、重启恢复、重复结算和临时偏移随时间恢复。它们不调用真实模型，不代表实际用户偏好，也不能验证 30 分钟冷却或 7 天恢复是合适的。
+
+单元测试另外检查事务回滚、多写入者幂等、渠道／收件人隔离、明确安静、生成中断、模型故障不投递、参数验证、部分配置保存、旧状态迁移和只读报告计数。前端原生桌面、微信、麦克风以及 Tencent 服务需要单独联调。
+
+读取已有使用数据的反馈证据：
+
+```powershell
+python -m evaluation.feedback_report <app.db的实际路径>
+```
+
+报告以只读方式打开数据库，分别统计创建事件、可见性确认、明确反馈、短语匹配、可见未响应、中性过期与取消。可见不等于已读，未响应不等于拒绝。报告没有全部被过滤的候选，也没有用户独立标注的漏报，所以不能从这些计数推导完整误报率、漏报率或策略的因果收益。
+
+成熟系统、前沿论文、下一阶段情景和真实使用评估方案见 [主动对话设计](../proactive/DESIGN.md)。

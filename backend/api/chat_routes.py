@@ -253,6 +253,13 @@ def get_messages(session_id: str, limit: int = 100, offset: int = 0):
             else:
                 d["images"] = []
             result.append(d)
+        if session_id == PROACTIVE_SESSION_ID:
+            from api.routes import _proactive_engine_ref
+            if _proactive_engine_ref:
+                feedback = _proactive_engine_ref.experience.message_feedback([item['id'] for item in result])
+                for item in result:
+                    if item['id'] in feedback:
+                        item['proactive_feedback'] = feedback[item['id']]
         return result
     finally:
         conn.close()
@@ -275,7 +282,7 @@ def save_message(
     try:
         now = datetime.now().isoformat()
         images_json = json.dumps(images, ensure_ascii=False) if images else None
-        conn.execute(
+        cursor = conn.execute(
             "INSERT INTO chat_messages (session_id, role, content, tool_name, images, created_at) VALUES (?,?,?,?,?,?)",
             (session_id, role, content, tool_name, images_json, now)
         )
@@ -285,6 +292,7 @@ def save_message(
             (now, preview, session_id)
         )
         conn.commit()
+        return cursor.lastrowid
     finally:
         conn.close()
 

@@ -70,6 +70,7 @@ from api.chat_routes import router as chat_router
 from api.tts_routes import tts_router
 from api.wechat_routes import router as wechat_router
 from api.runtime_routes import router as runtime_router
+from api.proactive_feedback_routes import router as proactive_feedback_router
 from collector.daemon import start_collector
 from blacklist.monitor import BlacklistMonitor
 
@@ -226,7 +227,7 @@ async def lifespan(app: FastAPI):
         if _soul_path.exists():
             _soul_content = _soul_path.read_text(encoding="utf-8")
 
-        _session_mgr = SessionManager(workspace=Path(__file__).parent)
+        _session_mgr = _agent_loop.sessions if _agent_loop else SessionManager(workspace=Path(__file__).parent)
         # 注意：_provider 是 lifespan 函数的局部变量，用 locals() 检查
         _resolved_provider = locals().get('_provider', None)
         if _resolved_provider is None:
@@ -242,7 +243,6 @@ async def lifespan(app: FastAPI):
             soul_content=_soul_content,
             patrol_interval=120,
         )
-        await _proactive_engine.start()
 
         # 注册 Collector 回调（System 1 实时触发）
         if _tracker:
@@ -292,38 +292,11 @@ async def lifespan(app: FastAPI):
                 _raw_cfg = _yaml.safe_load(_f) or {}
         _pcfg = _raw_cfg.get("proactive", {})
         if _pcfg:
-            from proactive import constants as _C
-            _FIELDS = {
-                "patrol_interval_sec": ("PATROL_INTERVAL_SEC", int),
-                "long_work_threshold_min": ("LONG_WORK_THRESHOLD_MIN", int),
-                "slacking_threshold_min": ("SLACKING_THRESHOLD_MIN", int),
-                "idle_threshold_min": ("IDLE_THRESHOLD_MIN", int),
-                "periodic_chat_threshold_hours": ("PERIODIC_CHAT_THRESHOLD_HOURS", int),
-                "gate_min_interval_min": ("GATE_MIN_INTERVAL_MIN", int),
-                "gate_max_daily_proactive": ("GATE_MAX_DAILY_PROACTIVE", int),
-                "gate_quiet_hours_start": ("GATE_QUIET_HOURS_START", int),
-                "gate_quiet_hours_end": ("GATE_QUIET_HOURS_END", int),
-                "gate_base_threshold": ("GATE_BASE_THRESHOLD", float),
-                "feedback_ignore_timeout_sec": ("FEEDBACK_IGNORE_TIMEOUT_SEC", int),
-                "silent_mode_default_hours": ("SILENT_MODE_DEFAULT_HOURS", float),
-            }
-            for _k, (_cn, _cast) in _FIELDS.items():
-                if _k in _pcfg:
-                    setattr(_C, _cn, _cast(_pcfg[_k]))
-            # 同步到 GateKeeper 实例
-            _gate = _proactive_engine.gate
-            if "gate_min_interval_min" in _pcfg:
-                _gate.min_interval_minutes = int(_pcfg["gate_min_interval_min"])
-            if "gate_max_daily_proactive" in _pcfg:
-                _gate.max_daily_proactive = int(_pcfg["gate_max_daily_proactive"])
-            if "gate_quiet_hours_start" in _pcfg or "gate_quiet_hours_end" in _pcfg:
-                _gate.quiet_hours = (_C.GATE_QUIET_HOURS_START, _C.GATE_QUIET_HOURS_END)
-            if "gate_base_threshold" in _pcfg:
-                _gate.base_threshold = float(_pcfg["gate_base_threshold"])
-            if "patrol_interval_sec" in _pcfg:
-                _proactive_engine.patrol_interval = int(_pcfg["patrol_interval_sec"])
-            print(f"   📝 已从 config.yaml 加载主动对话参数: {list(_pcfg.keys())}")
+            from proactive.settings import apply_settings, validated_settings
+            apply_settings(validated_settings(_pcfg), _proactive_engine)
+            print(f"   已加载主动对话参数: {list(_pcfg)}")
 
+        await _proactive_engine.start()
         print("✅ ProactiveEngine 启动成功（主动对话已激活）")
     except Exception as e:
         print(f"⚠️  ProactiveEngine 启动失败（不影响核心功能）: {e}")
@@ -353,6 +326,8 @@ async def lifespan(app: FastAPI):
     yield  # ── 服务运行中 ──────────────────────────────────────────────────────
 
     # ── shutdown ─────────────────────────────────────────────────────────────
+    if _proactive_engine:
+        await _proactive_engine.stop()
     if _wechat_channel:
         await _wechat_channel.stop()
     if _cron_service:
@@ -385,6 +360,7 @@ app.include_router(chat_router)
 app.include_router(tts_router)
 app.include_router(wechat_router)
 app.include_router(runtime_router)
+app.include_router(proactive_feedback_router)
 
 # ── 挂载 media 静态文件目录（图片持久化存储）──────────────────
 from fastapi.staticfiles import StaticFiles

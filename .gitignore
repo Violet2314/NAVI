@@ -22,6 +22,7 @@ pip-log.txt
 pip-delete-this-directory.txt
 .mypy_cache/
 .ruff_cache/
+.taste-skill/
 .pytest_cache/
 htmlcov/
 .coverage

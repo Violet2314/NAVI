@@ -42,7 +42,7 @@ def run(case: dict, environment: Path) -> dict:
         db_path = str(environment / "gate.sqlite3")
         options = {"quiet_hours": tuple(data.get("quiet_hours", [0, 0])), "base_threshold": 0.5,
                    "min_interval_minutes": 15, "max_daily_proactive": data.get("max_daily", 10)}
-        gate = GateKeeper(db_path, **options)
+        gate = GateKeeper(db_path, clock=lambda: now, **options)
         if data.get("last_sent_at"):
             gate.record_proactive("long_work", "care", now=datetime.fromisoformat(data["last_sent_at"]))
         if data.get("feedback"):
@@ -50,7 +50,7 @@ def run(case: dict, environment: Path) -> dict:
             learner.register_proactive_event("event", "long_work", "care")
             learner.process_feedback("event", data["feedback"])
         if data.get("restart"):
-            gate = GateKeeper(db_path, **options)
+            gate = GateKeeper(db_path, clock=lambda: now, **options)
         passed, reason = gate.should_speak(Trigger(type="long_work", urgency=data.get("urgency", 0.9)), now=now)
         return {"passed": passed, "reason": reason, "offsets": gate.get_stats()["threshold_offsets"]}
     if component == "buffer":

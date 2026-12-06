@@ -1,7 +1,7 @@
 """
 engine.py — 主动对话引擎：后台循环，串联所有模块
 
-双系统架构（参考 ProAct 论文）：
+双入口调度（本项目的工程划分，区别于论文里的双系统思考）：
 - System 1: Collector 回调 → 实时触发检测（同步→async 桥接）
 - System 2: 定时巡检 → 查 DB 深度分析
 
@@ -85,8 +85,10 @@ class ProactiveEngine:
         self.gate = GateKeeper(db_path)
         self.strategies = StrategySelector(soul_content)
         self.generator = ProactiveMessageGenerator(llm_provider, soul_content)
-        self.dispatcher = Dispatcher(ws_channel, session_manager, db_path)
         self.experience = ExperienceLearner(self.gate)
+        self.dispatcher = Dispatcher(ws_channel, session_manager, db_path, experience=self.experience)
+        self._trigger_lock = asyncio.Lock()
+        self._policy_revision = 0
 
         # ── 运行时状态 ──
         self._event_queue: asyncio.Queue = asyncio.Queue()
@@ -125,6 +127,9 @@ class ProactiveEngine:
         self._running = False
         for task in self._tasks:
             task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.dispatcher.close()
         self._tasks.clear()
         self.thought_buffer.clear()
         logger.info("ProactiveEngine stopped")
@@ -212,7 +217,6 @@ class ProactiveEngine:
         while self._running:
             try:
                 # 清除上轮的话题抑制
-                self.experience.clear_suppression()
                 # 查 DB 获取最近活动
                 context = self._gather_context_from_db()
                 triggers = self.trigger_detector.detect_deep(context)
@@ -270,16 +274,24 @@ class ProactiveEngine:
 
     @traced("proactive")
     async def _process_trigger(self, trigger: Trigger) -> None:
+        async with self._trigger_lock:
+            await self._process_trigger_locked(trigger)
+
+    async def _process_trigger_locked(self, trigger: Trigger) -> None:
         """门控 → 抑制检查 → 策略选择 → LLM 生成 → 分发 → 记录"""
         logger.info(f"🔄 _process_trigger: type={trigger.type}, urgency={trigger.urgency:.2f}, context={trigger.context}")
 
         # 1. 门控：该不该说？（纯规则，零 token）
+        self.experience.check_timeouts()
         passed, reason = self.gate.should_speak(trigger)
+        if passed and self.experience.has_pending_delivery():
+            passed, reason = False, "awaiting_feedback"
         from observability.trace import record
         record("gate_decision", stage="rules", passed=passed, reason=reason)
         if not passed:
             logger.info(f"🚫 Gate blocked: {trigger.type} ({reason})")
             return
+        revision = self._policy_revision
 
         # 2. 话题抑制检查：上轮 ACCEPT 过的话题不再提
         if self.experience.is_topic_suppressed(trigger.type):
@@ -294,15 +306,25 @@ class ProactiveEngine:
         record("gate_decision", stage="model", passed=should_speak, reason=decision_reason)
         if not should_speak:
             return
+        passed, reason = self.gate.should_speak(trigger)
+        if not passed or revision != self._policy_revision:
+            record("gate_decision", stage="before_generation", passed=False,
+                   reason=reason if not passed else "user_context_changed")
+            return
         strategy = self.strategies.select(trigger, context)
 
-        # 4. LLM 生成：具体说什么？（仅此步消耗 token）
+        # 4. LLM 生成：具体说什么？
         message, emotion = await self.generator.generate(
             strategy=strategy,
             trigger=trigger,
             context=context,
             soul_content=self.soul_content,
         )
+        passed, reason = self.gate.should_speak(trigger)
+        if not passed or revision != self._policy_revision or not message.strip():
+            record("gate_decision", stage="before_delivery", passed=False,
+                   reason=reason if not passed else "user_context_changed" if revision != self._policy_revision else "empty_generation")
+            return
 
         # 5. 分发：推送前端 + 写入会话历史
         event_id = await self.dispatcher.dispatch(
@@ -310,13 +332,15 @@ class ProactiveEngine:
             trigger=trigger,
             strategy=strategy,
             emotion=emotion,
+            can_deliver=lambda: revision == self._policy_revision and not self.gate.is_silent,
         )
+        if event_id is None:
+            return
 
         # 6. 记录到门控（冷却计时）
         self.gate.record_proactive(trigger.type, strategy)
 
-        # 7. 注册到经验系统（等待反馈）
-        self.experience.register_proactive_event(event_id, trigger.type, strategy)
+        # Event was registered before delivery, so fast UI receipts cannot race it.
         record("proactive_sent", event_id=event_id, trigger=trigger.type, strategy=strategy, output=message)
 
         logger.info(
@@ -372,29 +396,33 @@ class ProactiveEngine:
             "current_time": datetime.now().isoformat(),
             "user_facts": user_facts,
             "working_summary": working_summary,
+            "recent_feedback": [{key: item[key] for key in ('trigger_type', 'strategy', 'feedback', 'feedback_source', 'feedback_at')}
+                                for item in self.experience.list_events(5) if item['feedback']],
         }
 
     # ═══════════════════════════════════════════════════════════════════
     #  外部接口
     # ═══════════════════════════════════════════════════════════════════
 
-    def on_user_message(self, text: str) -> None:
-        """
-        用户发消息时调用（由 LocalWSChannel 触发）。
-        检查是否是对主动消息的回复，处理反馈。
-        """
-        if not self.experience.get_pending_count():
-            return
+    def on_user_message(self, text: str, *, channel: str, chat_id: str, recipient_id: str = ""):
+        self._policy_revision += 1
+        return self.experience.on_user_message(text, channel=channel, chat_id=chat_id, recipient_id=recipient_id)
 
-        # 最近的主动消息 event_id
-        pending = self.experience._pending_feedback
-        if not pending:
-            return
+    def submit_feedback(self, event_id: str, feedback: str, *, quiet_hours: float | None = None):
+        result = self.experience.process_feedback(event_id, feedback, channel="local_ws", chat_id="__proactive__",
+                                                  quiet_hours=quiet_hours)
+        if result.get("applied"):
+            self._policy_revision += 1
+        return result
 
-        # 取最近的一条待反馈消息
-        latest_id = max(pending.keys(), key=lambda k: pending[k]["sent_at"])
-        feedback = ExperienceLearner.classify_user_response(text)
-        self.experience.process_feedback(latest_id, feedback)
+    def set_quiet(self, hours: float):
+        self.gate.enter_silent_mode(hours)
+        self._policy_revision += 1
+        self.thought_buffer.clear()
+
+    def resume(self):
+        self.gate.exit_silent_mode()
+        self._policy_revision += 1
 
     def get_stats(self) -> dict:
         """获取引擎状态（用于调试/API）"""

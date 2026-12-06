@@ -1,7 +1,8 @@
 """
 thought_buffer.py — 想法缓冲区：合并窗口，防连续轰炸
 
-参考 xybruceliu/thoughtful-agents 的 thought_reservoir 设计。
+借鉴 thoughtful-agents 将候选暂存与表达分开的思路。
+本模块仅实现时间窗口合并，不含其语义显著性检索或想法动机评估。
 
 核心问题：
 - 用户连续切换 3 个应用 → 可能产生 3 个触发，但只应该说 1 句综合性的话

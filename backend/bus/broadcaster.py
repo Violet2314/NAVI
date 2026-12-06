@@ -57,7 +57,7 @@ class EventBroadcaster:
             self._connections.discard(ws)
         logger.info(f"[Broadcaster] 注销连接，当前 {len(self._connections)} 个")
 
-    async def broadcast(self, event: Dict[str, Any], *, exclude=None):
+    async def broadcast(self, event: Dict[str, Any], *, exclude=None, can_deliver=None):
         """
         向所有连接的 WebSocket 广播一个事件，可排除指定连接。
 
@@ -74,17 +74,26 @@ class EventBroadcaster:
             ]
 
         if not targets:
-            return
+            return 0
 
         dead: set = set()
+        sent: set = set()
 
         # tts_audio payload 体积较大（base64 编码音频），给更长的超时
         # 普通消息 2 秒，tts_audio 30 秒
         _timeout = 30.0 if event.get("type") == "tts_audio" else 2.0
 
+        async def _guarded_send(ws):
+            # Check inside the scheduled coroutine, after any lock/admission wait.
+            # A send already handed to a transport cannot be recalled here.
+            if can_deliver and not can_deliver():
+                return
+            await ws.send_text(message)
+            sent.add(ws)
+
         async def _send_one(ws):
             try:
-                await asyncio.wait_for(ws.send_text(message), timeout=_timeout)
+                await asyncio.wait_for(_guarded_send(ws), timeout=_timeout)
             except Exception:
                 dead.add(ws)
 
@@ -97,6 +106,7 @@ class EventBroadcaster:
             logger.info(f"[Broadcaster] 清理 {len(dead)} 个断开的连接")
 
         logger.info(f"[Broadcaster] 广播事件 type={event.get('type','?')} 到 {len(targets)} 个连接 (排除={exclude is not None})")
+        return len(sent)
 
     def broadcast_sync(self, event: Dict[str, Any]):
         """

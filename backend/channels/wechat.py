@@ -938,7 +938,7 @@ class WeChatChannel:
                 sender_id=from_user_id,
                 content=(memory_ctx + "【用户消息】\n" + text) if memory_ctx else text,
                 media=[],
-                metadata={"wechat_user_id": from_user_id},
+                metadata={"wechat_user_id": from_user_id, "raw_user_text": text},
             )
 
             # 拦截 message 工具的 send_callback，让 media 走 WeChat 发送通道

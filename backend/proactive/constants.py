@@ -147,17 +147,33 @@ BUFFER_CHECK_INTERVAL_SEC = 10
 #  EXPERIENCE — 经验学习参数
 # ═══════════════════════════════════════════════════════════════════════
 
-# 判定为 IGNORE 的超时时间（秒）：主动消息发出后多久没回复算无视
+# 可见心跳累计达到此时长仍无回复，记录为弱的未响应信号；不是阅读证明。
 FEEDBACK_IGNORE_TIMEOUT_SEC = 300
 
 # ACCEPT 时的阈值偏移量（负数 = 更容易触发）
-FEEDBACK_ACCEPT_DELTA = -0.05
+FEEDBACK_ACCEPT_DELTA = -0.02
 
 # REJECT 时的阈值偏移量（正数 = 更难触发）
 FEEDBACK_REJECT_DELTA = 0.10
 
-# IGNORE 时的阈值偏移量
-FEEDBACK_IGNORE_DELTA = 0.05
+# 跳过与未响应默认只影响暂时的打扰节奏，不推断内容偏好。
+FEEDBACK_IGNORE_DELTA = 0.0
+FEEDBACK_TIMEOUT_DELTA = 0.0
+
+# 临时学习量回归基线；不是用户显式设置的持久偏好。默认值需个人使用校准。
+FEEDBACK_OFFSET_HALF_LIFE_SEC = 7 * 24 * 60 * 60
+FEEDBACK_IGNORE_STREAK_RESET_SEC = 24 * 60 * 60
+
+# Usefulness does not grant permission to immediately interrupt again.
+FEEDBACK_ACCEPT_TOPIC_PAUSE_SEC = 30 * 60
+FEEDBACK_REJECT_TOPIC_PAUSE_SEC = 2 * 60 * 60
+FEEDBACK_IGNORE_PAUSE_SEC = 30 * 60
+FEEDBACK_IGNORE_PAUSE_STEP_SEC = 15 * 60
+FEEDBACK_IGNORE_PAUSE_MAX_SEC = 2 * 60 * 60
+FEEDBACK_ATTENTION_HEARTBEAT_SEC = 30
+FEEDBACK_ATTENTION_MAX_GAP_SEC = 45
+FEEDBACK_UNSEEN_EXPIRY_SEC = 24 * 60 * 60
+USER_ACTIVITY_GRACE_SEC = 120
 
 # REJECT 时进入静默模式的时长（小时）
 FEEDBACK_REJECT_SILENT_HOURS = 2.0
@@ -189,7 +205,7 @@ from llm_constants import (
 # ═══════════════════════════════════════════════════════════════════════
 
 # 主动消息使用的固定会话 key
-PROACTIVE_SESSION_KEY = "local_ws___proactive__"
+PROACTIVE_SESSION_KEY = "local_ws:__proactive__"
 
 # 持久化到 DB 的 session_id（与 chat_routes.py 中的 PROACTIVE_SESSION_ID 一致）
 PROACTIVE_DB_SESSION_ID = "__proactive__"

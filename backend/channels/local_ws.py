@@ -172,6 +172,7 @@ class LocalWSChannel:
                     sender_id="user",
                     content=(memory_ctx + "【用户消息】\n" + content) if memory_ctx else content,
                     media=media_list,
+                    metadata={"raw_user_text": content},
                 )
                 # ── 拦截 message 工具的 _send_callback，收集 media 和文字 ──
                 _media_to_push: list[str] = []  # 收集 message 工具附带的 media 路径

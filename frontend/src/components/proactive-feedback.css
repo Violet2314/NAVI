@@ -1,0 +1,43 @@
+.proactive-feedback {
+  color: var(--text-sub, #46545b);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 8px;
+  max-width: 100%;
+  text-align: left;
+}
+.proactive-feedback-label { display: block; margin-bottom: 4px; }
+.proactive-feedback-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.proactive-feedback button, .proactive-quiet-control button {
+  appearance: none;
+  background: transparent;
+  color: var(--text, #24333b);
+  border: 1px solid var(--border, #b8c4ca);
+  border-radius: 6px;
+  padding: 5px 8px;
+  min-height: 32px;
+  font: inherit;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.proactive-feedback button:hover:not(:disabled), .proactive-quiet-control button:hover:not(:disabled) {
+  border-color: currentColor;
+}
+.proactive-feedback button:focus-visible, .proactive-quiet-control button:focus-visible {
+  outline: 2px solid var(--primary, #08758a); outline-offset: 2px;
+}
+.proactive-feedback button:disabled, .proactive-quiet-control button:disabled { cursor: wait; opacity: .65; }
+.proactive-feedback-error { display: block; color: #a62a36; margin-top: 4px; }
+.proactive-quiet-control {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 12px;
+  padding: 12px 20px; border-bottom: 1px solid var(--border, #d7dfe2);
+  font-size: 13px; line-height: 1.5;
+}
+.proactive-quiet-control > div { flex: 1; min-width: 150px; }
+.proactive-quiet-control strong { display: block; color: var(--text, #24333b); font-weight: 600; }
+.proactive-quiet-control span { display: block; color: var(--text-sub, #46545b); }
+.proactive-quiet-control > .proactive-feedback-error { flex-basis: 100%; color: #a62a36; }
+@media (max-width: 480px) {
+  .proactive-feedback button, .proactive-quiet-control button { min-height: 44px; }
+}

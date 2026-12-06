@@ -193,14 +193,14 @@ function ProactiveConfigSection() {
       <div style={{ marginBottom: 14 }}>
         <SectionTitle icon={<MessageSquare size={13} />} label="反馈与静默" />
         <ConfigField
-          label="无视超时（秒）"
-          desc="主动消息发出后多久没回复算'被无视'，会微调阈值。默认 300 秒"
+          label="看见后未回应的等待时间（秒）"
+          desc="只累计提醒在前台可见时的时间；切到后台或离开不会继续累加。累计 300 秒未回应会温和减少同类打扰"
           value={cfg.feedback_ignore_timeout_sec ?? 300} min={60} max={1800}
           onChange={(v) => update("feedback_ignore_timeout_sec", parseInt(v))}
         />
         <ConfigField
-          label="拒绝后静默时长（小时）"
-          desc="用户说'别烦我'后静默多久。默认 2 小时"
+          label="请求安静时的默认时长（小时）"
+          desc="明确说“别打扰我”才暂停全部主动对话；“这次不用”只暂停同类话题。默认 2 小时"
           value={cfg.silent_mode_default_hours ?? 2} min={0.5} max={12} step={0.5}
           onChange={(v) => update("silent_mode_default_hours", parseFloat(v))}
         />

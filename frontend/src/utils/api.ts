@@ -62,7 +62,9 @@ export async function saveProactiveConfig(cfg: Record<string, unknown>) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(cfg),
   });
-  return res.json();
+  const data = await res.json();
+  if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '主动对话配置保存失败');
+  return data;
 }
 
 export async function fetchProactiveStatus() {
